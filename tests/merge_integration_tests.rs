@@ -2,7 +2,7 @@ mod common;
 
 use anyhow::Result;
 use common::TestRepo;
-use docker_control::commands::merge::{MergeOptions, MergePromptProvider, execute};
+use docker_control::commands::merge::{MergeDirection, MergeOptions, MergePromptProvider, execute};
 use std::process::Command;
 
 struct MockMergePromptProvider {
@@ -11,6 +11,10 @@ struct MockMergePromptProvider {
     confirm_cherry_pick: bool,
     conflict_resolution: String,
     confirm_push: bool,
+    /// Summaries to pick when backporting.
+    select_summaries: Vec<String>,
+    /// Summaries that must not be offered when backporting.
+    not_offered: Vec<String>,
 }
 
 impl MergePromptProvider for MockMergePromptProvider {
@@ -22,6 +26,22 @@ impl MergePromptProvider for MockMergePromptProvider {
     }
     fn select_release_branch(&self, _branches: Vec<String>) -> Result<String> {
         Ok(self.release_branch.clone())
+    }
+    fn select_direction(&self, _primary: &str, _release: &str) -> Result<MergeDirection> {
+        panic!("direction is passed through MergeOptions in these tests")
+    }
+    fn select_commits(&self, commits: &[(String, String)]) -> Result<Vec<String>> {
+        for (_, summary) in commits {
+            assert!(
+                !self.not_offered.contains(summary),
+                "{summary:?} should not be offered"
+            );
+        }
+        Ok(commits
+            .iter()
+            .filter(|(_, summary)| self.select_summaries.contains(summary))
+            .map(|(hash, _)| hash.clone())
+            .collect())
     }
     fn confirm_cherry_pick(&self, _count: usize) -> Result<bool> {
         Ok(self.confirm_cherry_pick)
@@ -59,8 +79,11 @@ fn test_successful_merge() -> Result<()> {
             confirm_cherry_pick: true,
             conflict_resolution: "Abort".to_string(),
             confirm_push: true,
+            select_summaries: vec![],
+            not_offered: vec![],
         }),
         keep_worktree: true,
+        direction: Some(MergeDirection::Up),
     };
 
     execute(&repo.root, None, options)?;
@@ -120,8 +143,11 @@ fn test_merge_vendor_module() -> Result<()> {
             confirm_cherry_pick: true,
             conflict_resolution: "Abort".to_string(),
             confirm_push: true,
+            select_summaries: vec![],
+            not_offered: vec![],
         }),
         keep_worktree: true,
+        direction: Some(MergeDirection::Up),
     };
 
     execute(&repo.root, Some("test/module".to_string()), options)?;
@@ -130,6 +156,106 @@ fn test_merge_vendor_module() -> Result<()> {
     assert!(remote_branches.contains(&"origin/1.0.x-merge".to_string()));
 
     Ok(())
+}
+
+#[test]
+fn test_merge_down() -> Result<()> {
+    let repo = TestRepo::new("merge_down")?;
+    repo.setup_basic_project()?;
+    let htdocs = repo.root.join("htdocs");
+
+    // Release branch cut from main
+    TestRepo::git_run(&htdocs, &["branch", "1.0.x"])?;
+    TestRepo::git_run(&htdocs, &["push", "origin", "1.0.x"])?;
+
+    // main moves on: a fix, a feature, a release commit
+    repo.write_file("htdocs/fix.txt", "fixed")?;
+    repo.commit_all("fix: a")?;
+    repo.write_file("htdocs/feature.txt", "feature")?;
+    repo.commit_all("feat: b")?;
+    repo.write_file("htdocs/version.txt", "1.1.0")?;
+    repo.commit_all("release: 1.1.0")?;
+    TestRepo::git_run(&htdocs, &["push", "origin", "main"])?;
+
+    let options = MergeOptions {
+        prompt_provider: Box::new(MockMergePromptProvider {
+            module: None,
+            release_branch: "1.0.x".to_string(),
+            confirm_cherry_pick: true,
+            conflict_resolution: "Abort".to_string(),
+            confirm_push: true,
+            select_summaries: vec!["fix: a".to_string()],
+            not_offered: vec!["release: 1.1.0".to_string()],
+        }),
+        keep_worktree: true,
+        direction: Some(MergeDirection::Down),
+    };
+
+    execute(&repo.root, None, options)?;
+
+    let remote_branches = repo_list_remote_branches(&htdocs)?;
+    assert!(remote_branches.contains(&"origin/main-into-1.0.x".to_string()));
+
+    let log = log_summaries(&htdocs, "origin/1.0.x..origin/main-into-1.0.x")?;
+    assert_eq!(log, vec!["fix: a".to_string()]);
+
+    Ok(())
+}
+
+#[test]
+fn test_merge_down_skips_already_backported_and_merge_commits() -> Result<()> {
+    let repo = TestRepo::new("merge_down_skip")?;
+    repo.setup_basic_project()?;
+    let htdocs = repo.root.join("htdocs");
+
+    TestRepo::git_run(&htdocs, &["branch", "1.0.x"])?;
+
+    // A fix on main that was already cherry-picked onto 1.0.x by hand
+    repo.write_file("htdocs/fix.txt", "fixed")?;
+    repo.commit_all("fix: already there")?;
+    TestRepo::git_run(&htdocs, &["checkout", "1.0.x"])?;
+    TestRepo::git_run(&htdocs, &["cherry-pick", "main"])?;
+    TestRepo::git_run(&htdocs, &["push", "origin", "1.0.x"])?;
+
+    // A merged side branch on main: the merge commit itself must not be offered
+    TestRepo::git_run(&htdocs, &["checkout", "-b", "side", "main"])?;
+    repo.write_file("htdocs/side.txt", "side")?;
+    repo.commit_all("feat: side")?;
+    TestRepo::git_run(&htdocs, &["checkout", "main"])?;
+    TestRepo::git_run(&htdocs, &["merge", "--no-ff", "-m", "Merge side", "side"])?;
+    TestRepo::git_run(&htdocs, &["push", "origin", "main"])?;
+
+    let options = MergeOptions {
+        prompt_provider: Box::new(MockMergePromptProvider {
+            module: None,
+            release_branch: "1.0.x".to_string(),
+            confirm_cherry_pick: true,
+            conflict_resolution: "Abort".to_string(),
+            confirm_push: true,
+            select_summaries: vec!["feat: side".to_string()],
+            not_offered: vec!["fix: already there".to_string(), "Merge side".to_string()],
+        }),
+        keep_worktree: true,
+        direction: Some(MergeDirection::Down),
+    };
+
+    execute(&repo.root, None, options)?;
+
+    let log = log_summaries(&htdocs, "origin/1.0.x..origin/main-into-1.0.x")?;
+    assert_eq!(log, vec!["feat: side".to_string()]);
+
+    Ok(())
+}
+
+fn log_summaries(path: &std::path::Path, range: &str) -> Result<Vec<String>> {
+    let output = Command::new("git")
+        .args(["log", "--format=%s", range])
+        .current_dir(path)
+        .output()?;
+    Ok(String::from_utf8(output.stdout)?
+        .lines()
+        .map(|s| s.to_string())
+        .collect())
 }
 
 fn repo_list_remote_branches(path: &std::path::Path) -> Result<Vec<String>> {

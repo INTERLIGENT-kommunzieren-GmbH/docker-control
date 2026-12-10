@@ -1,13 +1,25 @@
 use crate::git::{CleanupMode, GitService, WorktreeCleanup};
 use crate::ui;
 use anyhow::{Result, anyhow};
-use inquire::{Confirm, Select};
+use inquire::{Confirm, MultiSelect, Select};
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+/// Which way commits travel between a release branch and the primary branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeDirection {
+    /// Every commit of the release branch goes up into primary.
+    Up,
+    /// Selected commits of primary go down into the release branch (backport).
+    Down,
+}
 
 pub trait MergePromptProvider {
     fn select_module(&self, modules: Vec<String>) -> Result<String>;
     fn select_release_branch(&self, branches: Vec<String>) -> Result<String>;
+    fn select_direction(&self, primary: &str, release: &str) -> Result<MergeDirection>;
+    /// Pick the commits to backport; returns their hashes, oldest first.
+    fn select_commits(&self, commits: &[(String, String)]) -> Result<Vec<String>>;
     fn confirm_cherry_pick(&self, count: usize) -> Result<bool>;
     fn select_conflict_resolution(&self) -> Result<String>;
     fn confirm_push(&self, branch: &str) -> Result<bool>;
@@ -22,6 +34,33 @@ impl MergePromptProvider for InteractiveMergePromptProvider {
 
     fn select_release_branch(&self, branches: Vec<String>) -> Result<String> {
         Ok(Select::new("Select release branch to merge", branches).prompt()?)
+    }
+
+    fn select_direction(&self, primary: &str, release: &str) -> Result<MergeDirection> {
+        let up = format!("{} → {} (merge release up)", release, primary);
+        let down = format!("{} → {} (backport into release)", primary, release);
+        let choice = Select::new("Merge direction", vec![up.clone(), down]).prompt()?;
+        Ok(if choice == up {
+            MergeDirection::Up
+        } else {
+            MergeDirection::Down
+        })
+    }
+
+    fn select_commits(&self, commits: &[(String, String)]) -> Result<Vec<String>> {
+        let labels: Vec<String> = commits
+            .iter()
+            .map(|(hash, summary)| format!("{} - {}", &hash[..8], summary))
+            .collect();
+        let picked = MultiSelect::new("Select commits to cherry-pick", labels.clone())
+            .with_page_size(15)
+            .prompt()?;
+        Ok(commits
+            .iter()
+            .zip(&labels)
+            .filter(|(_, label)| picked.contains(label))
+            .map(|((hash, _), _)| hash.clone())
+            .collect())
     }
 
     fn confirm_cherry_pick(&self, count: usize) -> Result<bool> {
@@ -54,6 +93,8 @@ impl MergePromptProvider for InteractiveMergePromptProvider {
 pub struct MergeOptions {
     pub prompt_provider: Box<dyn MergePromptProvider>,
     pub keep_worktree: bool,
+    /// `None` asks; `--up`/`--down` set it.
+    pub direction: Option<MergeDirection>,
 }
 
 impl Default for MergeOptions {
@@ -61,6 +102,7 @@ impl Default for MergeOptions {
         Self {
             prompt_provider: Box::new(InteractiveMergePromptProvider),
             keep_worktree: false,
+            direction: None,
         }
     }
 }
@@ -119,7 +161,27 @@ pub fn execute(project_dir: &Path, module: Option<String>, options: MergeOptions
     git.update_branch(&release_branch)?;
     git.update_branch(&primary_branch)?;
 
-    let merge_branch = format!("{}-merge", release_branch);
+    let direction = match options.direction {
+        Some(d) => d,
+        None => options
+            .prompt_provider
+            .select_direction(&primary_branch, &release_branch)?,
+    };
+
+    // Commits travel from `source` to `target`; `merge_branch` is cut from the target and
+    // becomes the PR source.
+    let (source_branch, target_branch, merge_branch) = match direction {
+        MergeDirection::Up => (
+            release_branch.clone(),
+            primary_branch.clone(),
+            format!("{}-merge", release_branch),
+        ),
+        MergeDirection::Down => (
+            primary_branch.clone(),
+            release_branch.clone(),
+            format!("{}-into-{}", primary_branch, release_branch),
+        ),
+    };
     ui::info(format!("Merge branch: {}", merge_branch));
 
     // Check if merge branch already exists natively
@@ -137,144 +199,86 @@ pub fn execute(project_dir: &Path, module: Option<String>, options: MergeOptions
         project_dir.join("releases")
     };
 
-    let release_wt_path = worktree_base.join(&release_branch);
     let merge_wt_path = worktree_base.join(&merge_branch);
 
     std::fs::create_dir_all(&worktree_base)?;
 
-    ui::info("Creating separate worktrees for source and merge branches...");
     let mode = if options.keep_worktree {
         CleanupMode::Keep
     } else {
         CleanupMode::Always
     };
 
-    // Release worktree
-    git.create_worktree(&release_branch, &release_wt_path, Some(&release_branch))?;
-    let _release_cleanup = WorktreeCleanup::new(&git_path, release_wt_path.clone(), mode);
+    // Release worktree, only when merging up. Going down the source is the primary
+    // branch, which is usually checked out in the main repo and can't get a worktree.
+    let _release_cleanup = if direction == MergeDirection::Up {
+        ui::info("Creating separate worktrees for source and merge branches...");
+        let release_wt_path = worktree_base.join(&release_branch);
+        git.create_worktree(&release_branch, &release_wt_path, Some(&release_branch))?;
+        Some(WorktreeCleanup::new(&git_path, release_wt_path, mode))
+    } else {
+        ui::info("Creating worktree for the merge branch...");
+        None
+    };
 
-    // Merge worktree (created from primary branch)
+    // Merge worktree (created from the target branch)
     git.create_worktree(
         &merge_branch,
         &merge_wt_path,
-        Some(&format!("origin/{}", primary_branch)),
+        Some(&format!("origin/{}", target_branch)),
     )?;
     let mut _merge_cleanup = WorktreeCleanup::new(&git_path, merge_wt_path.clone(), mode);
 
     let merge_wt_git = GitService::open(&merge_wt_path)?;
 
     // Get commits to cherry-pick
-    let commits = git.get_commits_between(&primary_branch, &release_branch)?;
+    let commits = match direction {
+        MergeDirection::Up => git.get_commits_between(&primary_branch, &release_branch)?,
+        MergeDirection::Down => git.get_backport_candidates(&release_branch, &primary_branch)?,
+    };
 
     if commits.is_empty() {
         ui::info("No new commits found to merge.");
         return Ok(());
     }
 
-    ui::info(format!(
-        "Found {} commits to cherry-pick into {}:",
-        commits.len(),
-        merge_branch
-    ));
-    for (hash, summary) in &commits {
-        ui::info(format!("  • {} - {}", &hash[..8], summary));
-    }
-
-    if !options.prompt_provider.confirm_cherry_pick(commits.len())? {
-        ui::info("Merge cancelled.");
-        return Ok(());
-    }
-
-    for (hash, summary) in commits {
-        ui::info(format!("Cherry-picking {} - {}...", &hash[..8], summary));
-
-        // Cherry-pick natively if possible, but for interactive conflict resolution,
-        // using Command on the worktree is safer and easier.
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(&merge_wt_path)
-            .arg("cherry-pick")
-            .arg(&hash)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()?;
-
-        if !status.success() {
-            ui::critical(format!(
-                "Cherry-pick failed for commit {}. Conflict detected.",
-                &hash[..8]
+    let commits = match direction {
+        MergeDirection::Up => {
+            ui::info(format!(
+                "Found {} commits to cherry-pick into {}:",
+                commits.len(),
+                merge_branch
             ));
-
-            loop {
-                let choice = options.prompt_provider.select_conflict_resolution()?;
-
-                match choice.as_str() {
-                    "Start merge tool" => {
-                        let _ = Command::new("git")
-                            .arg("-C")
-                            .arg(&merge_wt_path)
-                            .arg("mergetool")
-                            .stdin(Stdio::inherit())
-                            .stdout(Stdio::inherit())
-                            .stderr(Stdio::inherit())
-                            .status();
-                    }
-                    "I have resolved it" => {
-                        // Check if conflicts still exist
-                        let output = Command::new("git")
-                            .arg("-C")
-                            .arg(&merge_wt_path)
-                            .arg("status")
-                            .arg("--porcelain")
-                            .output()?;
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        if stdout.contains("UU") || stdout.contains("AA") || stdout.contains("DD") {
-                            ui::warning("Conflicts still exist in the following files:");
-                            for line in stdout.lines() {
-                                if line.starts_with("UU")
-                                    || line.starts_with("AA")
-                                    || line.starts_with("DD")
-                                {
-                                    ui::info(format!("  • {}", &line[3..]));
-                                }
-                            }
-                            continue;
-                        }
-
-                        // Commit the resolution
-                        let continue_status = Command::new("git")
-                            .arg("-C")
-                            .arg(&merge_wt_path)
-                            .arg("cherry-pick")
-                            .arg("--continue")
-                            .env("GIT_EDITOR", "true")
-                            .stdin(Stdio::inherit())
-                            .stdout(Stdio::inherit())
-                            .stderr(Stdio::inherit())
-                            .status()?;
-
-                        if !continue_status.success() {
-                            ui::critical(
-                                "cherry-pick --continue failed. You may still have unresolved conflicts.",
-                            );
-                            continue;
-                        }
-                        break;
-                    }
-                    _ => {
-                        let _ = Command::new("git")
-                            .arg("-C")
-                            .arg(&merge_wt_path)
-                            .arg("cherry-pick")
-                            .arg("--abort")
-                            .status();
-                        return Err(anyhow!("Merge aborted by user due to conflicts."));
-                    }
-                }
+            for (hash, summary) in &commits {
+                ui::info(format!("  • {} - {}", &hash[..8], summary));
             }
+
+            if !options.prompt_provider.confirm_cherry_pick(commits.len())? {
+                ui::info("Merge cancelled.");
+                return Ok(());
+            }
+            commits
         }
-    }
+        MergeDirection::Down => {
+            ui::info(format!(
+                "Found {} commits on {} that {} does not have yet.",
+                commits.len(),
+                source_branch,
+                target_branch
+            ));
+            let picked = options.prompt_provider.select_commits(&commits)?;
+            if picked.is_empty() {
+                ui::info("Merge cancelled.");
+                return Ok(());
+            }
+            commits
+                .into_iter()
+                .filter(|(hash, _)| picked.contains(hash))
+                .collect()
+        }
+    };
+
+    cherry_pick_commits(&merge_wt_path, &commits, options.prompt_provider.as_ref())?;
 
     ui::success(format!(
         "Successfully prepared merge branch: {}",
@@ -310,12 +314,12 @@ pub fn execute(project_dir: &Path, module: Option<String>, options: MergeOptions
                 merge_branch
             ));
             ui::info(format!("Source branch: {}", merge_branch));
-            ui::info(format!("Target branch: {}", primary_branch));
+            ui::info(format!("Target branch: {}", target_branch));
             ui::info("\nNext steps:");
             ui::info("1. Go to your Git hosting service web interface");
             ui::info(format!(
                 "2. Create a merge/pull request from '{}' to '{}'",
-                merge_branch, primary_branch
+                merge_branch, target_branch
             ));
             ui::info("3. Review the changes and merge when ready");
 
@@ -331,5 +335,105 @@ pub fn execute(project_dir: &Path, module: Option<String>, options: MergeOptions
         _merge_cleanup.cancel();
     }
 
+    Ok(())
+}
+
+/// Cherry-picks `commits` in order into the worktree at `merge_wt_path`, letting the user
+/// resolve each conflict interactively (merge tool / resolved / abort).
+fn cherry_pick_commits(
+    merge_wt_path: &Path,
+    commits: &[(String, String)],
+    prompts: &dyn MergePromptProvider,
+) -> Result<()> {
+    for (hash, summary) in commits {
+        ui::info(format!("Cherry-picking {} - {}...", &hash[..8], summary));
+
+        // Cherry-pick natively if possible, but for interactive conflict resolution,
+        // using Command on the worktree is safer and easier.
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(merge_wt_path)
+            .arg("cherry-pick")
+            .arg(hash)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()?;
+
+        if !status.success() {
+            ui::critical(format!(
+                "Cherry-pick failed for commit {}. Conflict detected.",
+                &hash[..8]
+            ));
+
+            loop {
+                let choice = prompts.select_conflict_resolution()?;
+
+                match choice.as_str() {
+                    "Start merge tool" => {
+                        let _ = Command::new("git")
+                            .arg("-C")
+                            .arg(merge_wt_path)
+                            .arg("mergetool")
+                            .stdin(Stdio::inherit())
+                            .stdout(Stdio::inherit())
+                            .stderr(Stdio::inherit())
+                            .status();
+                    }
+                    "I have resolved it" => {
+                        // Check if conflicts still exist
+                        let output = Command::new("git")
+                            .arg("-C")
+                            .arg(merge_wt_path)
+                            .arg("status")
+                            .arg("--porcelain")
+                            .output()?;
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        if stdout.contains("UU") || stdout.contains("AA") || stdout.contains("DD") {
+                            ui::warning("Conflicts still exist in the following files:");
+                            for line in stdout.lines() {
+                                if line.starts_with("UU")
+                                    || line.starts_with("AA")
+                                    || line.starts_with("DD")
+                                {
+                                    ui::info(format!("  • {}", &line[3..]));
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Commit the resolution
+                        let continue_status = Command::new("git")
+                            .arg("-C")
+                            .arg(merge_wt_path)
+                            .arg("cherry-pick")
+                            .arg("--continue")
+                            .env("GIT_EDITOR", "true")
+                            .stdin(Stdio::inherit())
+                            .stdout(Stdio::inherit())
+                            .stderr(Stdio::inherit())
+                            .status()?;
+
+                        if !continue_status.success() {
+                            ui::critical(
+                                "cherry-pick --continue failed. You may still have unresolved conflicts.",
+                            );
+                            continue;
+                        }
+                        break;
+                    }
+                    _ => {
+                        let _ = Command::new("git")
+                            .arg("-C")
+                            .arg(merge_wt_path)
+                            .arg("cherry-pick")
+                            .arg("--abort")
+                            .status();
+                        return Err(anyhow!("Merge aborted by user due to conflicts."));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }

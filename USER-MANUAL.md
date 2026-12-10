@@ -533,13 +533,17 @@ docker-control release
 docker-control release some-vendor-module
 ```
 
-#### `merge [module]`
-Cherry-pick a release branch back into the primary branch via an isolated
-`<release>-merge` branch, skipping `release:`-prefixed commits, then push for a PR. See
+#### `merge [module] [--up|--down]`
+Cherry-pick between a release branch and the primary branch, then push for a PR. **Up**
+brings every commit of the release branch into primary via an isolated `<release>-merge`
+branch, skipping `release:`-prefixed commits. **Down** backports the commits you pick from
+primary into the release branch via `<primary>-into-<release>`. Without a flag you're asked
+for the direction. See
 [Release & merge workflows in depth](#11-release--merge-workflows-in-depth).
 
 ```bash
-docker-control merge
+docker-control merge          # asks for the direction
+docker-control merge --down   # backport fixes from main into a release branch
 ```
 
 #### `deploy <env> [options]`
@@ -995,15 +999,34 @@ excluded when merging back.
 
 1. Optionally select the main project or a vendor module.
 2. Pre-flight: `fetch`, determine primary branch, list release branches, pick one.
-3. Create two worktrees: the release branch, and a new `<release>-merge` branch based on
+3. Choose the direction: up (release → primary, below) or down (primary → release, see
+   [Merging down](#merging-down)). `--up` / `--down` skip this question.
+4. Create two worktrees: the release branch, and a new `<release>-merge` branch based on
    `origin/<primary>`.
-4. Compute the commits on the release branch not in primary, **excluding `release:`
+5. Compute the commits on the release branch not in primary, **excluding `release:`
    commits**, and confirm.
-5. Cherry-pick each commit. On conflict, choose to **launch the merge tool**, mark it
+6. Cherry-pick each commit. On conflict, choose to **launch the merge tool**, mark it
    **resolved**, or **abort**.
-6. On success, push `<release>-merge` and print next steps for opening a PR from
+7. On success, push `<release>-merge` and print next steps for opening a PR from
    `<release>-merge` into the primary branch. The local merge branch is cleaned up on a
    successful push; on failure or if you decline the push, it's preserved for inspection.
+
+#### Merging down
+
+`merge --down` backports fixes from the primary branch into a release branch, for a
+patch release on a branch that is still maintained.
+
+1. A single worktree is created: `<primary>-into-<release>` (e.g. `main-into-2.8.x`),
+   based on `origin/<release>`.
+2. You pick the commits to backport from a list of the primary branch's commits the
+   release branch doesn't have yet. Nothing is preselected. The list leaves out merge
+   commits, `release:` commits, and commits whose change the release branch already has
+   under another hash (for example, copies that an earlier merge up cherry-picked into
+   primary). Picking nothing cancels.
+3. The selected commits are cherry-picked oldest first, with the same conflict handling as
+   merging up.
+4. `<primary>-into-<release>` is pushed, and the next steps describe a PR into the
+   **release** branch.
 
 ---
 

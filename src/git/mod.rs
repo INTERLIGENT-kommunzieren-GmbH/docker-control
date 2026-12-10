@@ -286,6 +286,51 @@ impl GitService {
         self.collect_commits(revwalk)
     }
 
+    /// Commits on `primary` that `release` lacks, oldest first, for backporting: merge
+    /// commits and `release:` commits are left out, and so is any commit whose change
+    /// `release` already has under another hash (patch-id equivalence, `--cherry-pick`).
+    /// Primary carries cherry-picked copies of every earlier merge up, so a plain
+    /// `release..primary` would offer those back. git2 has no patch-id range filter,
+    /// hence the `git` CLI.
+    pub fn get_backport_candidates(
+        &self,
+        release: &str,
+        primary: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(self.repo.path())
+            .args([
+                "rev-list",
+                "--reverse",
+                "--right-only",
+                "--cherry-pick",
+                "--no-merges",
+            ])
+            .arg(format!("{}...{}", release, primary))
+            .output()
+            .context("Failed to run git rev-list")?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "git rev-list {}...{} failed: {}",
+                release,
+                primary,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+
+        let mut commits = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let id = git2::Oid::from_str(line.trim())?;
+            let commit = self.repo.find_commit(id)?;
+            let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
+            if !summary.starts_with("release:") {
+                commits.push((id.to_string(), summary));
+            }
+        }
+        Ok(commits)
+    }
+
     fn collect_commits(&self, mut revwalk: git2::Revwalk) -> Result<Vec<(String, String)>> {
         revwalk.set_sorting(git2::Sort::REVERSE)?;
 

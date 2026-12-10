@@ -117,10 +117,16 @@ enum Commands {
     InstallClaude,
     /// Install all Homebrew-installable dependencies, including optional ones
     InstallDeps,
-    /// Merge release branch to main using selective cherry-pick workflow
+    /// Merge a release branch up into main, or main down into a release branch, via cherry-pick
     Merge {
         /// Optional module name
         module: Option<String>,
+        /// Merge the release branch up into the primary branch (skips the direction prompt)
+        #[arg(long, conflicts_with = "down")]
+        up: bool,
+        /// Backport selected commits of the primary branch down into the release branch
+        #[arg(long)]
+        down: bool,
     },
     /// Manage vendor modules checked out for local development
     Module {
@@ -638,11 +644,21 @@ async fn async_main() -> anyhow::Result<()> {
         Commands::InstallDeps => {
             commands::install_deps::execute()?;
         }
-        Commands::Merge { module } => {
+        Commands::Merge { module, up, down } => {
+            let direction = if up {
+                Some(commands::merge::MergeDirection::Up)
+            } else if down {
+                Some(commands::merge::MergeDirection::Down)
+            } else {
+                None
+            };
             commands::merge::execute(
                 &project_dir,
                 module,
-                commands::merge::MergeOptions::default(),
+                commands::merge::MergeOptions {
+                    direction,
+                    ..Default::default()
+                },
             )?;
         }
         Commands::Module { action } => {
