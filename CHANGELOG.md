@@ -2,7 +2,7 @@
 
 All notable changes since 2.3.0 are documented here.
 
-## Unreleased
+## 2.8.3 — 2026-12-10
 - The Composer container started by `release` and `deploy` now has a usable home. It runs as your user, which has no account in the image, so `HOME` was `/` and `COMPOSER_HOME` the root-owned `/composer`. `git config --global` failed on `//.gitconfig`, Composer ran without a cache, and `config/composer.config.json` (private repositories, auth) was never applied. The container now gets `HOME=/tmp` and the php service's `COMPOSER_HOME=/var/www/.composer`, with `config/composer.config.json` and `volumes/composer-cache` mounted as they are for the php service.
 - `release` no longer leaves a stale `composer.lock`. Composer includes `version` in the lock's content hash, so a patch release that bumped `composer.json` without touching the lock made every install warn that the lock file was out of date. Patch releases now refresh the hash (`composer update --lock`, package versions unchanged). Every release commits `composer.json` and `composer.lock` together.
 - `release` sets the version with `composer config`, so `composer.json` keeps its formatting and key order.
