@@ -2,7 +2,7 @@
 
 All notable changes since 2.3.0 are documented here.
 
-## Unreleased
+## 2.8.4 — 2026-12-10
 - `deploy` of a release without a `composer.json` (a plain PHP project, or a tag from before the project used Composer) no longer fails with "Composer could not find a composer.json file". It skips `composer install` and deploys the release as it is.
 - `deploy` no longer fails on a project without a Symfony-style console. It asks the new release's console for its commands (`list --raw`) and runs only the maintenance, cache, migration, schema-tool and COPS commands it has. Without a console all of them are skipped (and the maintenance-mode prompt with them), and the release still goes live.
 
