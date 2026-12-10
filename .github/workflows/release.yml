@@ -316,6 +316,37 @@ jobs:
 
             export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
             brew update
+            # dist generates single-use `target_triple` / `install_binary_aliases!` helpers that
+            # `brew style` flags (Homebrew/SingleUseMethod) and cannot autocorrect, so inline them,
+            # and add the missing `test do` block.
+            # Hand edit: dist-workspace.toml has `allow-dirty = ["ci"]` so `dist` keeps it.
+            python3 - "Formula/${filename}" <<'PY'
+          import re, sys
+          path = sys.argv[1]
+          src = open(path).read()
+          src, n = re.subn(r"\n  def (target_triple|install_binary_aliases!)\n.*?\n  end\n", "\n", src, flags=re.S)
+          src, m = re.subn(
+              r"^    install_binary_aliases!$",
+              '    cpu = Hardware::CPU.arm? ? "aarch64" : "x86_64"\n'
+              '    os = OS.mac? ? "apple-darwin" : "unknown-linux-gnu"\n'
+              '    BINARY_ALIASES[:"#{cpu}-#{os}"].each do |source, dests|\n'
+              "      dests.each { |dest| bin.install_symlink bin/source.to_s => dest }\n"
+              "    end",
+              src, flags=re.M)
+          # dist generates no `test do` block (FormulaAudit/Test); check the binary and its alias.
+          src, t = re.subn(
+              r"\n  end\nend\n\Z",
+              "\n  end\n\n"
+              "  test do\n"
+              '    assert_match version.to_s, shell_output("#{bin}/docker-control --version")\n'
+              '    assert_match version.to_s, shell_output("#{bin}/dc2 --version")\n'
+              "  end\n"
+              "end\n",
+              src)
+          if (n, m, t) != (2, 1, 1):
+              sys.exit(f"unexpected formula shape: removed {n} helpers, replaced {m} calls, added {t} tests")
+          open(path, "w").write(src)
+          PY
             # We avoid reformatting user-provided data such as the app description and homepage.
             brew style --except-cops FormulaAudit/Homepage,FormulaAudit/Desc,FormulaAuditStrict --fix "Formula/${filename}" || true
 
