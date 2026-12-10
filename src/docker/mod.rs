@@ -679,6 +679,68 @@ pub fn exec_as_user_output(
         .context("Failed to execute docker compose exec")
 }
 
+/// Builds the one-shot `docker run` that runs `script` with Composer against `tree` — a
+/// release worktree or a deploy checkout — mounted at `/var/www/html`.
+///
+/// It runs as the host user so the files it writes stay ours. That user has no passwd
+/// entry in the image, so `HOME` would fall back to `/` and the image's
+/// `COMPOSER_HOME=/composer` is root-owned. Neither can be written: `git config --global`
+/// fails on `//.gitconfig` and Composer runs without a cache. `HOME` is therefore set to
+/// `/tmp`. `/var/www` is root-owned too, so git could not create its `.gitconfig.lock`
+/// there. `COMPOSER_HOME` gets the same `/var/www/.composer` as the php service, with the
+/// same two mounts: `config/composer.config.json` (private repositories, auth) and
+/// `volumes/composer-cache`. The cache directory is created first, because Docker would
+/// create a missing bind-mount source as root. `--group-add www-data` makes the image's
+/// `/var/www/.composer` writable for the `.htaccess` Composer drops into its home.
+///
+/// `git config` runs from `/tmp` (`-C`) because it looks for a repository in the
+/// working directory first. A release worktree's `.git` file points at a host path that
+/// isn't mounted, so from `/var/www/html` git printed `fatal: not a git repository`.
+pub fn composer_run_command(
+    project_dir: &Path,
+    tree: &Path,
+    php_version: &str,
+    ssh_auth_port: &str,
+    script: &str,
+) -> Result<Command> {
+    let cache_dir = project_dir.join("volumes/composer-cache");
+    std::fs::create_dir_all(&cache_dir)
+        .with_context(|| format!("Failed to create {}", cache_dir.display()))?;
+
+    let mut cmd = Command::new("docker");
+    cmd.args(["run", "--rm"])
+        .arg("-u")
+        .arg(crate::git::get_docker_user_id())
+        .args(["--group-add", "www-data"])
+        .args(["-e", "HOME=/tmp"])
+        .args(["-e", "COMPOSER_HOME=/var/www/.composer"])
+        .arg("-e")
+        .arg(format!("SSH_AUTH_PORT={}", ssh_auth_port))
+        .args(["-e", "SSH_AUTH_SOCK=/tmp/ssh-agent.sock"])
+        .args(["--add-host", "host.docker.internal:host-gateway"]);
+
+    let composer_config = project_dir.join("config/composer.config.json");
+    if composer_config.is_file() {
+        cmd.arg("-v").arg(format!(
+            "{}:/var/www/.composer/config.json:ro",
+            composer_config.display()
+        ));
+    }
+
+    cmd.arg("-v")
+        .arg(format!("{}:/var/www/.composer/cache", cache_dir.display()))
+        .arg("-v")
+        .arg(format!("{}:/var/www/html", tree.display()))
+        .arg(format!("fduarte42/docker-php:{}", php_version))
+        .args(["bash", "-c"])
+        .arg(format!(
+            "git -C /tmp config --global --add safe.directory /var/www/html; /docker-php-init; {}",
+            script
+        ));
+
+    Ok(cmd)
+}
+
 fn find_ingress_dir() -> Result<PathBuf> {
     // 1. Check environment variable
     if let Ok(env_path) = std::env::var("DOCKER_CONTROL_INGRESS_DIR") {
@@ -802,6 +864,50 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("console help"), "unexpected message: {err}");
+    }
+
+    #[test]
+    fn composer_run_command_gives_composer_a_writable_home_and_the_project_config() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("config")).unwrap();
+        std::fs::write(project.path().join("config/composer.config.json"), "{}").unwrap();
+        let tree = project.path().join("tree");
+
+        let cmd = composer_run_command(project.path(), &tree, "8.5", "host:2222", "composer i -o")
+            .unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(args.contains(&"HOME=/tmp".to_string()));
+        assert!(args.contains(&"COMPOSER_HOME=/var/www/.composer".to_string()));
+        assert!(args.contains(&format!(
+            "{}:/var/www/.composer/config.json:ro",
+            project.path().join("config/composer.config.json").display()
+        )));
+        assert!(args.contains(&format!(
+            "{}:/var/www/.composer/cache",
+            project.path().join("volumes/composer-cache").display()
+        )));
+        assert!(args.contains(&format!("{}:/var/www/html", tree.display())));
+        assert_eq!(
+            args.last().unwrap(),
+            "git -C /tmp config --global --add safe.directory /var/www/html; /docker-php-init; composer i -o"
+        );
+        // Created up front so Docker doesn't create it as root.
+        assert!(project.path().join("volumes/composer-cache").is_dir());
+    }
+
+    #[test]
+    fn composer_run_command_skips_a_missing_composer_config() {
+        let project = tempfile::tempdir().unwrap();
+        let cmd =
+            composer_run_command(project.path(), project.path(), "8.5", "h:1", "true").unwrap();
+        assert!(
+            !cmd.get_args()
+                .any(|a| a.to_string_lossy().contains("config.json"))
+        );
     }
 
     #[test]

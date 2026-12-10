@@ -47,6 +47,9 @@ async fn test_successful_deploy() -> Result<()> {
     // Create a release tag
     TestRepo::git_run(&repo.root.join("htdocs"), &["tag", "v1.0.0"])?;
     TestRepo::git_run(&repo.root.join("htdocs"), &["push", "origin", "v1.0.0"])?;
+    // Move main past the tag, so a release tree leaking into htdocs' index would show.
+    repo.write_file("htdocs/after-release.txt", "not in v1.0.0")?;
+    repo.commit_all("After the release")?;
 
     // Setup deploy config
     repo.write_file(
@@ -137,6 +140,16 @@ async fn test_successful_deploy() -> Result<()> {
     assert!(log_content.contains("rm -f '/var/www/my-app/releases/"));
     assert!(log_content.contains("shared:maintenance hard"));
     assert!(log_content.contains("migrations:migrate --no-interaction"));
+
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(repo.root.join("htdocs"))
+        .output()?;
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout),
+        "",
+        "deploy touched htdocs"
+    );
 
     Ok(())
 }

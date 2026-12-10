@@ -1,5 +1,6 @@
 use crate::config::{DeployConfig, Environment};
-use crate::git::{GitService, get_docker_user_id};
+use crate::docker;
+use crate::git::GitService;
 use crate::ssh;
 use crate::ui;
 use crate::utils::dependencies;
@@ -220,6 +221,9 @@ async fn create_deployment_archive(
     let mut checkout = git2::build::CheckoutBuilder::new();
     checkout.target_dir(&temp_extract_dir);
     checkout.force();
+    // Without this, libgit2 writes the release tree into htdocs' index and
+    // the checked-out branch shows the release as staged changes.
+    checkout.update_index(false);
     repo.checkout_tree(&obj, Some(&mut checkout))
         .context("Failed to checkout tree to temp directory")?;
 
@@ -235,35 +239,14 @@ async fn create_deployment_archive(
         php_version
     ));
 
-    let mut docker_cmd = Command::new("docker");
-    docker_cmd
-        .arg("run")
-        .arg("--rm")
-        .arg("-u")
-        .arg(get_docker_user_id())
-        .arg("--group-add")
-        .arg("www-data")
-        .arg("-e")
-        .arg(format!("SSH_AUTH_PORT={}", ssh_auth_port));
-
-    docker_cmd
-        .arg("-e")
-        .arg("SSH_AUTH_SOCK=/tmp/ssh-agent.sock")
-        .arg("--add-host")
-        .arg("host.docker.internal:host-gateway")
-        .arg("-v")
-        .arg(format!(
-            "{}/volumes/composer-cache:/var/www/.composer/cache",
-            project_dir.display()
-        ))
-        .arg("-v")
-        .arg(format!("{}:/var/www/html", temp_extract_dir.display()))
-        .arg(format!("fduarte42/docker-php:{}", php_version))
-        .arg("bash")
-        .arg("-c")
-        .arg("git config --global --add safe.directory /var/www/html; /docker-php-init; composer i -o");
-
-    let status = docker_cmd.status()?;
+    let status = docker::composer_run_command(
+        project_dir,
+        &temp_extract_dir,
+        &php_version,
+        &ssh_auth_port,
+        "composer i -o",
+    )?
+    .status()?;
     if !status.success() {
         let _ = fs::remove_dir_all(&temp_extract_dir);
         return Err(anyhow!("Composer install failed"));

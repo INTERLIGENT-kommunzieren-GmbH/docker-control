@@ -2,6 +2,19 @@
 
 All notable changes since 2.3.0 are documented here.
 
+## Unreleased
+- The Composer container started by `release` and `deploy` now has a usable home. It runs as your user, which has no account in the image, so `HOME` was `/` and `COMPOSER_HOME` the root-owned `/composer`. `git config --global` failed on `//.gitconfig`, Composer ran without a cache, and `config/composer.config.json` (private repositories, auth) was never applied. The container now gets `HOME=/tmp` and the php service's `COMPOSER_HOME=/var/www/.composer`, with `config/composer.config.json` and `volumes/composer-cache` mounted as they are for the php service.
+- `release` no longer leaves a stale `composer.lock`. Composer includes `version` in the lock's content hash, so a patch release that bumped `composer.json` without touching the lock made every install warn that the lock file was out of date. Patch releases now refresh the hash (`composer update --lock`, package versions unchanged). Every release commits `composer.json` and `composer.lock` together.
+- `release` sets the version with `composer config`, so `composer.json` keeps its formatting and key order.
+- `release` and `merge` no longer leave staged changes on a checked-out branch. Bringing the primary branch (or a release branch) up to `origin` moved only the branch ref, leaving your index and files at the old commit, and `git status` showed the difference as staged. Now the files move too, like `git reset --keep`. Local changes that would be overwritten stop the command, and local commits that are not on `origin` are reported along with the previous tip.
+- `release` now commits the `CHANGELOG.md` it generates. It used to write the file into the release worktree and never commit it, so it disappeared with the worktree. It now goes into the same `release:` commit as `composer.json` and `composer.lock`, and `release:` commits are no longer listed in it.
+- The Composer container no longer prints `fatal: not a git repository: …/.git/worktrees/…` during a release. `git config --global` looked for a repository in the release worktree, whose `.git` file points at a host path the container doesn't have. It now runs from `/tmp`.
+- `deploy` no longer stages the deployed release on the branch checked out in `htdocs`. Extracting the release into `deployments/` also wrote its tree into `htdocs`' index, so after a deploy `git status` showed the release's `composer.json`/`composer.lock` as staged changes.
+- Patch releases now push the `X.Y.x` branch as well as the tag. Previously only the tag was pushed, so the next patch started from the branch without the previous release commit: its changelog lost the previous patch's section, and the version bump was made again on the old base. The branch push is fast-forward only and goes before the tag, so a branch that moved on `origin` stops the release before anything is published.
+- A patch release's changelog now starts at the previous release on its branch (the branch cut or the last patch). It used to start at the newest matching tag, so in a project with an old `X.Y.0` tag from before the branch, the first patch repeated the whole branch history.
+- A push that the server refuses, for example to a protected branch, now fails the command. libgit2 reports such refusals only through a callback, so they used to be ignored silently.
+- A patch release of an `X.Y.x` branch that exists only on `origin` now works. It previously failed with "reference is not a branch". Patch releases also now start from the branch's `origin` state, instead of committing on top of a stale local branch.
+
 ## 2.8.2 — 2026-11-24
 - Update all dependencies to their latest versions, including `base64` 0.23, `hmac` 0.13 and `sha1` 0.11 (used to match hashed `known_hosts` entries during deploy). No behaviour changes.
 - Build releases with cargo-dist 0.34.0, and the macOS binary on GitHub's `macos-latest` runner now that `macos-14` is retired.

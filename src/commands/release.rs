@@ -1,11 +1,11 @@
-use crate::git::{CleanupMode, GitService, WorktreeCleanup, get_docker_user_id};
+use crate::docker;
+use crate::git::{CleanupMode, GitService, WorktreeCleanup};
 use crate::ui;
 use anyhow::{Result, anyhow};
 use inquire::{Confirm, Select};
-use serde_json::Value;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 pub trait PromptProvider {
     fn confirm_breaking_change(&self) -> Result<bool>;
@@ -186,34 +186,9 @@ fn create_release_branch(
     };
     let mut cleanup = WorktreeCleanup::new(git_path, worktree_dir.clone(), mode);
 
-    // Update composer.json version
-    update_composer_version(&worktree_dir, version)?;
-
-    // Commit composer.json update
     let worktree_git = GitService::open(&worktree_dir)?;
-    if let Err(e) = worktree_git.add_file(Path::new("composer.json")) {
-        ui::warning(format!("Failed to add composer.json: {}", e));
-    } else if let Err(e) = worktree_git.commit(&format!(
-        "release: Updated version in composer.json for {}",
-        version
-    )) {
-        ui::warning(format!("Failed to commit composer.json: {}", e));
-    }
-
-    // Create composer.lock via Docker
-    execute_composer_install(project_dir, &worktree_dir, options)?;
-
-    // Commit composer.lock
-    if let Err(e) = worktree_git.add_file(Path::new("composer.lock")) {
-        ui::warning(format!("Failed to add composer.lock: {}", e));
-    } else if let Err(e) =
-        worktree_git.commit(&format!("release: Add composer.lock for {}", version))
-    {
-        ui::warning(format!("Failed to commit composer.lock: {}", e));
-    }
-
-    // Generate changelog
     generate_changelog(git, &worktree_dir, version, primary_branch, true)?;
+    commit_release(project_dir, &worktree_dir, &worktree_git, version, options)?;
 
     // Push branch
     ui::info(format!("Pushing release branch {} to origin...", version));
@@ -248,7 +223,10 @@ fn create_patch_tag(
         branch, tag
     ));
 
-    // Check if worktree already exists, if not create it
+    // Bring the local branch up to origin first. This also creates it when the branch so
+    // far exists only on origin, and fast-forwards a worktree left over from a kept run.
+    git.update_branch(branch)?;
+
     if !worktree_dir.exists() {
         git.create_worktree(branch, &worktree_dir, Some(branch))?;
     }
@@ -260,26 +238,8 @@ fn create_patch_tag(
     let mut cleanup = WorktreeCleanup::new(git_path, worktree_dir.clone(), mode);
 
     let worktree_git = GitService::open(&worktree_dir)?;
-
-    // Sync with origin
-    ui::info(format!("Pulling latest changes for branch {}...", branch));
-    worktree_git.pull(branch)?;
-
-    // Update composer.json version
-    update_composer_version(&worktree_dir, tag)?;
-
-    // Commit composer.json update
-    if let Err(e) = worktree_git.add_file(Path::new("composer.json")) {
-        ui::warning(format!("Failed to add composer.json: {}", e));
-    } else if let Err(e) = worktree_git.commit(&format!(
-        "release: Updated version in composer.json for {}",
-        tag
-    )) {
-        ui::warning(format!("Failed to commit composer.json: {}", e));
-    }
-
-    // Generate changelog
     generate_changelog(git, &worktree_dir, tag, branch, false)?;
+    commit_release(project_dir, &worktree_dir, &worktree_git, tag, options)?;
 
     // Create tag
     ui::info(format!("Creating tag {}...", tag));
@@ -287,8 +247,18 @@ fn create_patch_tag(
         return Err(anyhow!("Failed to create tag {}: {}", tag, e));
     }
 
-    // Push tag
-    ui::info(format!("Pushing tag {} to origin...", tag));
+    // Push the branch too, so the next patch release starts from this one: its
+    // changelog, version and lock. The branch goes first: if origin has moved on, the
+    // fast-forward is rejected before a tag is published.
+    ui::info(format!(
+        "Pushing branch {} and tag {} to origin...",
+        branch, tag
+    ));
+    if let Err(e) = worktree_git.push_branch(branch) {
+        ui::critical(format!("Failed to push branch to origin: {}", e));
+        cleanup.cancel();
+        return Err(anyhow!("Failed to push branch {} to origin.", branch));
+    }
     if let Err(e) = worktree_git.push_tag(tag) {
         ui::critical(format!("Failed to push tag to origin: {}", e));
         cleanup.cancel();
@@ -298,50 +268,80 @@ fn create_patch_tag(
     Ok(())
 }
 
-pub fn update_composer_version(worktree_dir: &Path, version: &str) -> Result<()> {
-    let composer_path = worktree_dir.join("composer.json");
-    if !composer_path.exists() {
-        return Ok(());
-    }
-
-    let composer_version = if version.ends_with(".x") && !version.ends_with("-dev") {
+/// The `version` written to `composer.json`: a release branch `X.Y.x` becomes `X.Y.x-dev`,
+/// which is how Composer names a branch version.
+pub fn composer_version(version: &str) -> String {
+    if version.ends_with(".x") {
         format!("{}-dev", version)
     } else {
         version.to_string()
+    }
+}
+
+/// The container script that sets `version` and brings `composer.lock` in line with it.
+///
+/// Composer includes `version` in the lock's `content-hash`, so bumping it without touching
+/// the lock makes every later install warn that the lock is out of date. An existing lock
+/// only has its hash refreshed (`update --lock`, package versions unchanged). Without one,
+/// `install` resolves and writes it. `composer config` does the edit so the file keeps its
+/// formatting and key order.
+pub fn composer_version_script(version: &str, has_lock: bool) -> String {
+    let lock_step = if has_lock {
+        "composer update --lock --no-install"
+    } else {
+        "composer i -o"
     };
+    format!(
+        "composer config version '{}' && {}",
+        composer_version(version),
+        lock_step
+    )
+}
 
-    ui::info(format!(
-        "Updating version in composer.json to {}...",
-        composer_version
-    ));
-    let content = fs::read_to_string(&composer_path)?;
-    let mut json: Value = serde_json::from_str(&content)?;
+/// Makes the one `release:` commit: the version in `composer.json`, a `composer.lock`
+/// that matches it, and the `CHANGELOG.md` that [`generate_changelog`] just wrote.
+///
+/// All three go into a single commit so no release commit has a stale lock. The changelog
+/// is generated before this commit exists, so it never lists the release commit itself.
+fn commit_release(
+    project_dir: &Path,
+    worktree_dir: &Path,
+    worktree_git: &GitService,
+    version: &str,
+    options: &ReleaseOptions,
+) -> Result<()> {
+    if worktree_dir.join("composer.json").exists() {
+        ui::info(format!(
+            "Updating version in composer.json to {} and refreshing composer.lock...",
+            composer_version(version)
+        ));
 
-    if let Some(obj) = json.as_object_mut() {
-        obj.insert("version".to_string(), Value::String(composer_version));
+        if options.skip_composer {
+            ui::info("Skipping composer (mocked/test mode)");
+        } else {
+            run_composer(
+                project_dir,
+                worktree_dir,
+                &composer_version_script(version, worktree_dir.join("composer.lock").exists()),
+            )?;
+        }
+
+        worktree_git.add_file(Path::new("composer.json"))?;
+        if worktree_dir.join("composer.lock").exists() {
+            worktree_git.add_file(Path::new("composer.lock"))?;
+        }
     }
 
-    let updated_content = serde_json::to_string_pretty(&json)?;
-    fs::write(composer_path, updated_content)?;
+    worktree_git.add_file(Path::new("CHANGELOG.md"))?;
+    worktree_git.commit(&format!(
+        "release: Updated version and changelog for {}",
+        version
+    ))?;
+
     Ok(())
 }
 
-fn execute_composer_install(
-    project_dir: &Path,
-    worktree_dir: &Path,
-    options: &ReleaseOptions,
-) -> Result<()> {
-    if options.skip_composer {
-        ui::info("Skipping composer install (mocked/test mode)");
-        return Ok(());
-    }
-
-    if !worktree_dir.join("composer.json").exists() {
-        return Ok(());
-    }
-
-    ui::info("Generating composer.lock via Docker...");
-
+fn run_composer(project_dir: &Path, worktree_dir: &Path, script: &str) -> Result<()> {
     // Load PHP_VERSION from .env
     let env_content = fs::read_to_string(project_dir.join(".env")).unwrap_or_default();
     let php_version = env_content
@@ -353,30 +353,20 @@ fn execute_composer_install(
     let ssh_auth_port =
         std::env::var("SSH_AUTH_PORT").unwrap_or_else(|_| "host.docker.internal:2222".to_string());
 
-    let status = Command::new("docker")
-        .arg("run")
-        .arg("--rm")
-        .arg("-u")
-        .arg(get_docker_user_id())
-        .arg("-e")
-        .arg(format!("SSH_AUTH_PORT={}", ssh_auth_port))
-        .arg("-e")
-        .arg("SSH_AUTH_SOCK=/tmp/ssh-agent.sock")
-        .arg("--add-host")
-        .arg("host.docker.internal:host-gateway")
-        .arg("-v")
-        .arg(format!("{}:/var/www/html", worktree_dir.to_string_lossy()))
-        .arg(format!("fduarte42/docker-php:{}", php_version))
-        .arg("bash")
-        .arg("-c")
-        .arg("/docker-php-init; composer i -o")
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()?;
+    let status = docker::composer_run_command(
+        project_dir,
+        worktree_dir,
+        php_version,
+        &ssh_auth_port,
+        script,
+    )?
+    .stdin(Stdio::inherit())
+    .stdout(Stdio::inherit())
+    .stderr(Stdio::inherit())
+    .status()?;
 
     if !status.success() {
-        return Err(anyhow!("Composer install failed"));
+        return Err(anyhow!("Composer failed"));
     }
 
     // Cleanup vendor
@@ -413,15 +403,27 @@ fn generate_changelog(
             }
         }
     } else {
-        // For patch, between last tag and current branch
+        // For patch, since the previous release on this branch: its latest `release:`
+        // commit (the branch cut or the last patch), or where the newest matching tag
+        // meets the branch, whichever is newer. A tag alone isn't enough: `X.Y.0` may be
+        // an old tag from before the branch was cut.
         let tags = git.list_tags()?;
-        let prefix = version.split('.').take(2).collect::<Vec<_>>().join(".");
-        let matching_tags: Vec<_> = tags.iter().filter(|t| t.starts_with(&prefix)).collect();
+        let prefix = format!(
+            "{}.",
+            version.split('.').take(2).collect::<Vec<_>>().join(".")
+        );
+        let tag_point = match tags.iter().rfind(|t| t.starts_with(&prefix)) {
+            Some(tag) => Some(git.get_merge_base(tag, base)?),
+            None => None,
+        };
+        let since = match (git.last_release_commit(base)?, tag_point) {
+            (Some(a), Some(b)) => Some(if git.is_ancestor(&a, &b)? { b } else { a }),
+            (a, b) => a.or(b),
+        };
 
-        if let Some(last_tag) = matching_tags.last() {
-            git.get_commits_between_range(&format!("{}..{}", last_tag, base))?
-        } else {
-            git.get_all_commits_from(base)?
+        match since {
+            Some(since) => git.get_commits_between_range(&format!("{}..{}", since, base))?,
+            None => git.get_all_commits_from(base)?,
         }
     };
 

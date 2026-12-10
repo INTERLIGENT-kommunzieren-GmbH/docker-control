@@ -232,6 +232,32 @@ impl GitService {
         self.collect_commits(revwalk)
     }
 
+    /// The newest `release:` commit on `rev`'s first-parent line: where the release
+    /// branch was cut, or the last patch release made on it.
+    pub fn last_release_commit(&self, rev: &str) -> Result<Option<String>> {
+        let mut revwalk = self.repo.revwalk()?;
+        revwalk.push(self.repo.revparse_single(rev)?.peel_to_commit()?.id())?;
+        revwalk.simplify_first_parent()?;
+        for id in revwalk {
+            let commit = self.repo.find_commit(id?)?;
+            if commit
+                .summary()
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.starts_with("release:"))
+            {
+                return Ok(Some(commit.id().to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
+        let a = self.repo.revparse_single(ancestor)?.peel_to_commit()?.id();
+        let b = self.repo.revparse_single(of)?.peel_to_commit()?.id();
+        Ok(a == b || self.repo.graph_descendant_of(b, a)?)
+    }
+
     pub fn list_tags(&self) -> Result<Vec<String>> {
         let mut tags = Vec::new();
         self.repo.tag_foreach(|_id, name| {
@@ -247,8 +273,9 @@ impl GitService {
     }
 
     pub fn get_merge_base(&self, one: &str, two: &str) -> Result<String> {
-        let obj1 = self.repo.revparse_single(one)?;
-        let obj2 = self.repo.revparse_single(two)?;
+        // Peel, so an annotated tag works too.
+        let obj1 = self.repo.revparse_single(one)?.peel_to_commit()?;
+        let obj2 = self.repo.revparse_single(two)?.peel_to_commit()?;
         let base = self.repo.merge_base(obj1.id(), obj2.id())?;
         Ok(base.to_string())
     }
@@ -444,15 +471,80 @@ impl GitService {
             }
         }
 
-        // Fast-forward local branch to match origin
+        // Move the local branch to origin's tip
         let mut local_branch = self.repo.find_branch(branch_name, BranchType::Local)?;
+        let local_id = local_branch.get().peel_to_commit()?.id();
         let remote_branch = self
             .repo
             .find_branch(&format!("origin/{}", branch_name), BranchType::Remote)?;
         let remote_target = remote_branch.get().peel_to_commit()?;
+        if local_id == remote_target.id() {
+            return Ok(());
+        }
+
+        if !self
+            .repo
+            .graph_descendant_of(remote_target.id(), local_id)?
+        {
+            crate::ui::warning(format!(
+                "Local branch {} has commits that are not on origin/{}; resetting it to origin (previous tip {}).",
+                branch_name, branch_name, local_id
+            ));
+        }
+
+        self.checkout_where_checked_out(
+            &format!("refs/heads/{}", branch_name),
+            remote_target.as_object(),
+        )?;
 
         let ref_ = local_branch.get_mut();
         ref_.set_target(remote_target.id(), "Fast-forwarding to origin")?;
+
+        Ok(())
+    }
+
+    /// Checks `target` out in whichever working tree — this one or a linked worktree — has
+    /// `refname` checked out, ahead of the caller moving that ref.
+    ///
+    /// Moving a checked-out branch's ref alone leaves its index and files at the old commit,
+    /// so `git status` then shows the difference as staged changes. A safe checkout from
+    /// `HEAD` is `git reset --keep`: files that differ only between the two commits are
+    /// updated, and local modifications that would be overwritten make it fail instead.
+    fn checkout_where_checked_out(&self, refname: &str, target: &git2::Object) -> Result<()> {
+        let head_is = |repo: &Repository| {
+            repo.find_reference("HEAD")
+                .ok()
+                .and_then(|head| head.symbolic_target().ok().flatten().map(|t| t == refname))
+                .unwrap_or(false)
+        };
+        let checkout = |repo: &Repository| -> Result<()> {
+            let mut opts = git2::build::CheckoutBuilder::new();
+            opts.safe();
+            repo.checkout_tree(target, Some(&mut opts))
+                .context(format!(
+                    "Cannot update {} in {:?}: local changes would be overwritten",
+                    refname,
+                    repo.workdir().unwrap_or(repo.path())
+                ))?;
+            Ok(())
+        };
+
+        if !self.repo.is_bare() && head_is(&self.repo) {
+            return checkout(&self.repo);
+        }
+
+        for name in self.repo.worktrees()?.iter().flatten().flatten() {
+            let Ok(worktree) = self.repo.find_worktree(name) else {
+                continue;
+            };
+            if worktree.validate().is_err() {
+                continue;
+            }
+            let repo = Repository::open_from_worktree(&worktree)?;
+            if head_is(&repo) {
+                return checkout(&repo);
+            }
+        }
 
         Ok(())
     }
@@ -565,44 +657,38 @@ impl GitService {
         Ok(())
     }
 
+    /// Pushes a branch to origin. Fast-forward only: a branch that moved on origin is
+    /// rejected, not overwritten.
     pub fn push_branch(&self, branch_name: &str) -> Result<()> {
-        let mut remote = self.repo.find_remote("origin")?;
-        let refspec = format!("refs/heads/{}:refs/heads/{}", branch_name, branch_name);
-        let callbacks = Self::auth_callbacks();
-        let mut push_options = PushOptions::new();
-        push_options.remote_callbacks(callbacks);
-        remote.push(&[&refspec], Some(&mut push_options))?;
-        Ok(())
+        self.push_ref(&format!("refs/heads/{}", branch_name))
     }
 
     pub fn push_tag(&self, tag_name: &str) -> Result<()> {
-        let mut remote = self.repo.find_remote("origin")?;
-        let refspec = format!("refs/tags/{}:refs/tags/{}", tag_name, tag_name);
-        let callbacks = Self::auth_callbacks();
-        let mut push_options = PushOptions::new();
-        push_options.remote_callbacks(callbacks);
-        remote.push(&[&refspec], Some(&mut push_options))?;
-        Ok(())
+        self.push_ref(&format!("refs/tags/{}", tag_name))
     }
 
-    pub fn pull(&self, branch_name: &str) -> Result<()> {
+    fn push_ref(&self, refname: &str) -> Result<()> {
         let mut remote = self.repo.find_remote("origin")?;
-        let callbacks = Self::auth_callbacks();
-        let mut fetch_options = FetchOptions::new();
-        fetch_options.remote_callbacks(callbacks);
-        remote.fetch(&[branch_name], Some(&mut fetch_options), None)?;
-
-        let fetch_head = self.repo.find_reference("FETCH_HEAD")?;
-        let fetch_commit = fetch_head.peel_to_commit()?;
-
-        let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.force();
-
-        self.repo
-            .checkout_tree(fetch_commit.as_object(), Some(&mut checkout_builder))?;
-        self.repo.set_head(&format!("refs/heads/{}", branch_name))?;
-
-        Ok(())
+        let refspec = format!("{}:{}", refname, refname);
+        // libgit2 reports a ref the server refused (non-fast-forward, protected
+        // branch, existing tag) only through this callback; push() still returns Ok.
+        let mut rejected = None;
+        {
+            let mut callbacks = Self::auth_callbacks();
+            callbacks.push_update_reference(|_, status| {
+                if let Some(message) = status {
+                    rejected = Some(message.to_string());
+                }
+                Ok(())
+            });
+            let mut push_options = PushOptions::new();
+            push_options.remote_callbacks(callbacks);
+            remote.push(&[&refspec], Some(&mut push_options))?;
+        }
+        match rejected {
+            Some(message) => Err(anyhow!("origin rejected {}: {}", refname, message)),
+            None => Ok(()),
+        }
     }
 
     pub fn has_branch(&self, name: &str) -> Result<bool> {

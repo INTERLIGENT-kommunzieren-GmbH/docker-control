@@ -949,17 +949,40 @@ working tree is never disturbed.
 ### `release`
 
 1. Optionally select the main project or a vendor module.
-2. Pre-flight: `fetch`, determine the primary branch, update it.
+2. Pre-flight: `fetch`, determine the primary branch, and move it to `origin`. If you have
+   it checked out, your files move with it, like `git reset --keep`. Local changes that
+   would be overwritten stop the release instead.
 3. Determine the version:
    - No release branches yet → initial release **`1.0.x`**.
    - **Breaking change?** → next major `X.0.x`.
    - **New feature?** → next minor `X.Y.x`.
    - Otherwise → **patch**: pick an existing `X.Y.x` branch, next patch `X.Y.Z`.
-4. **Minor/major/initial** create a new `X.Y.x` **branch**: update `composer.json`
-   version to `X.Y.x-dev`, generate `composer.lock` via Docker, commit both, generate a
-   `CHANGELOG.md`, and push the branch.
-5. **Patch** creates a **tag** on the `X.Y.x` branch: update `composer.json` to the exact
-   version, generate the changelog, create tag `X.Y.Z`, and push the tag.
+4. **Minor/major/initial** create a new `X.Y.x` **branch**: generate a `CHANGELOG.md`
+   section, set the `composer.json` version to `X.Y.x-dev`, generate `composer.lock` via
+   Docker, commit all three in one `release:` commit, and push the branch.
+5. **Patch** creates a **tag** on the `X.Y.x` branch. It brings the branch up to `origin`
+   first (creating it locally if only `origin` has it), generates the changelog, sets
+   `composer.json` to the exact version, refreshes the `composer.lock` hash to match
+   (`composer update --lock`, package versions unchanged), commits all three in one
+   `release:` commit, then creates tag `X.Y.Z` and pushes both the branch and the tag. The
+   branch push is fast-forward only, so if someone pushed to `X.Y.x` during the release,
+   it fails before the tag is published.
+
+The changelog lists the commits since the previous release, leaving out `release:` commits.
+Because each patch release pushes its `release:` commit to the branch, the next one starts
+from it, and `CHANGELOG.md` grows one section per release. Between releases, the branch's
+`composer.json` keeps the last released version rather than `X.Y.x-dev`. Composer ignores
+`version` for a branch it loads from Git, so this only shows when you read the file.
+
+The version is set with `composer config`, so `composer.json` keeps its formatting and key
+order. Composer includes `version` in the lock's `content-hash`, so the lock is always
+updated in the same commit. Otherwise every install of the release would warn that the lock
+file is out of date.
+
+The Composer container that release and deploy start runs as your user with `HOME=/tmp`.
+It uses the same `COMPOSER_HOME` as the php service, `/var/www/.composer`, with the project's
+`config/composer.config.json` and `volumes/composer-cache` mounted into it. Private
+repositories and the shared cache therefore work there exactly as they do in `dc2 console`.
 
 `release:`-prefixed commits are used for the composer.json/lock bookkeeping so they can be
 excluded when merging back.
