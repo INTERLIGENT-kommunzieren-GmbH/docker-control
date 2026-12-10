@@ -21,6 +21,27 @@ pub fn exec_ssh(user: &str, domain: &str, command: &str) -> Result<()> {
     Ok(())
 }
 
+/// Runs `command` on the server and returns its stdout. Without a tty, so the output
+/// comes back as the command wrote it.
+pub fn output_ssh(user: &str, domain: &str, command: &str) -> Result<String> {
+    let output = Command::new("ssh")
+        .arg("-o")
+        .arg("LogLevel=QUIET")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-A")
+        .arg(format!("{}@{}", user, domain))
+        .arg("--")
+        .arg(command)
+        .output()?;
+
+    if !output.status.success() {
+        return Err(anyhow!("SSH command failed with status {}", output.status));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 pub fn copy_ssh(user: &str, domain: &str, src: &std::path::Path, dest: &str) -> Result<()> {
     let status = Command::new("scp")
         .arg("-o")

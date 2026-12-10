@@ -20,10 +20,18 @@ fi
 if [ "{}" = "scp" ] && [ -n "$FAIL_SCP" ]; then
   exit 1
 fi
+# The console's command list, as `console list --raw` prints it.
+if [ "{}" = "ssh" ] && [[ "$*" == *"list --raw"* ]]; then
+  [ -n "$NO_CONSOLE" ] && exit 1
+  printf '%s  description\n' shared:maintenance shared:clear-opcc orm:clear-cache:metadata \
+    orm:clear-cache:query orm:clear-cache:result migrations:migrate orm:schema-tool:update \
+    cops:outdated cops:permissions
+fi
 exit 0
 "#,
         name,
         log_file.to_string_lossy(),
+        name,
         name,
         name
     );
@@ -150,6 +158,105 @@ async fn test_successful_deploy() -> Result<()> {
         "",
         "deploy touched htdocs"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_deploy_of_a_release_without_composer_json_skips_composer() -> Result<()> {
+    let repo = TestRepo::new("deploy-no-composer")?;
+    repo.setup_mezzio_project()?;
+    let htdocs = repo.root.join("htdocs");
+    // A release tagged before the project used Composer.
+    TestRepo::git_run(&htdocs, &["rm", "-q", "composer.json"])?;
+    repo.commit_all("Before Composer")?;
+    TestRepo::git_run(&htdocs, &["tag", "v0.9.0"])?;
+    TestRepo::git_run(&htdocs, &["push", "origin", "v0.9.0"])?;
+    repo.write_file(
+        ".deploy.json",
+        r#"{"version": "1.0", "environments": {"prod": {"user": "deploy-user", "domain": "example.com", "serviceRoot": "/var/www/my-app"}}}"#,
+    )?;
+
+    let bin_dir = repo.root.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let log_file = repo.root.join("ssh_commands.log");
+    for name in ["ssh", "scp", "7z", "docker"] {
+        create_fake_bin(&bin_dir, name, &log_file)?;
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_docker-control"))
+        .args(["deploy", "prod", "--release", "v0.9.0", "--yes"])
+        .current_dir(&repo.root)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.to_string_lossy(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("DOCKER_CONTROL_SKIP_SSH_AGENT", "1")
+        .env("DOCKER_CONTROL_SKIP_DEPENDENCY_CHECK", "1")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "Deploy command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let log_content = fs::read_to_string(&log_file)?;
+    assert!(!log_content.contains("composer i -o"), "{log_content}");
+    assert!(log_content.contains("7z a "), "{log_content}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_deploy_without_a_console_skips_the_console_steps() -> Result<()> {
+    let repo = TestRepo::new("deploy-no-console")?;
+    repo.setup_mezzio_project()?;
+    let htdocs = repo.root.join("htdocs");
+    TestRepo::git_run(&htdocs, &["tag", "v1.0.0"])?;
+    TestRepo::git_run(&htdocs, &["push", "origin", "v1.0.0"])?;
+    repo.write_file(
+        ".deploy.json",
+        r#"{"version": "1.0", "environments": {"prod": {"user": "deploy-user", "domain": "example.com", "serviceRoot": "/var/www/my-app"}}}"#,
+    )?;
+
+    let bin_dir = repo.root.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let log_file = repo.root.join("ssh_commands.log");
+    for name in ["ssh", "scp", "7z", "docker"] {
+        create_fake_bin(&bin_dir, name, &log_file)?;
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_docker-control"))
+        .args(["deploy", "prod", "--release", "v1.0.0", "--yes"])
+        .current_dir(&repo.root)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.to_string_lossy(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("DOCKER_CONTROL_SKIP_SSH_AGENT", "1")
+        .env("DOCKER_CONTROL_SKIP_DEPENDENCY_CHECK", "1")
+        .env("NO_CONSOLE", "1")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "Deploy command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let log_content = fs::read_to_string(&log_file)?;
+    for step in ["shared:", "orm:", "migrations:"] {
+        assert!(!log_content.contains(step), "ran {step}: {log_content}");
+    }
+    // The release itself is still switched live.
+    assert!(log_content.contains("ln -s 'releases/"), "{log_content}");
 
     Ok(())
 }

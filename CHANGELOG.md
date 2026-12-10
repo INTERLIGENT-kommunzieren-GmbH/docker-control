@@ -2,6 +2,10 @@
 
 All notable changes since 2.3.0 are documented here.
 
+## Unreleased
+- `deploy` of a release without a `composer.json` (a plain PHP project, or a tag from before the project used Composer) no longer fails with "Composer could not find a composer.json file". It skips `composer install` and deploys the release as it is.
+- `deploy` no longer fails on a project without a Symfony-style console. It asks the new release's console for its commands (`list --raw`) and runs only the maintenance, cache, migration, schema-tool and COPS commands it has. Without a console all of them are skipped (and the maintenance-mode prompt with them), and the release still goes live.
+
 ## 2.8.3 — 2026-12-10
 - The Composer container started by `release` and `deploy` now has a usable home. It runs as your user, which has no account in the image, so `HOME` was `/` and `COMPOSER_HOME` the root-owned `/composer`. `git config --global` failed on `//.gitconfig`, Composer ran without a cache, and `config/composer.config.json` (private repositories, auth) was never applied. The container now gets `HOME=/tmp` and the php service's `COMPOSER_HOME=/var/www/.composer`, with `config/composer.config.json` and `volumes/composer-cache` mounted as they are for the php service.
 - `release` no longer leaves a stale `composer.lock`. Composer includes `version` in the lock's content hash, so a patch release that bumped `composer.json` without touching the lock made every install warn that the lock file was out of date. Patch releases now refresh the hash (`composer update --lock`, package versions unchanged). Every release commits `composer.json` and `composer.lock` together.

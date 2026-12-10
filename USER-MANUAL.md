@@ -887,13 +887,17 @@ If you see “SSH agent forwarding is not available”, ensure `ssh-agent` is ru
 4. **Teams "started" notification** (if `teamsWebhookUrl` is configured).
 5. **Build the archive** locally: check out the release tree with git, run `composer install -o`
    inside a `fduarte42/docker-php:<PHP_VERSION>` container (using SSH agent forwarding),
-   then compress with `7z` into `deployments/<timestamp>_<release>.7z`.
+   then compress with `7z` into `deployments/<timestamp>_<release>.7z`. A release without a
+   `composer.json` skips the `composer install` and is archived as it is.
 6. **Transfer & extract** the archive to `<serviceRoot>/releases/<timestamp>_<release>/`
    over `scp`/`ssh`, then remove the archive.
 7. **Prune** old releases, keeping the 5 most recent (never the live `current`).
 8. **Shared paths** — symlink each `sharedDirectories`/`sharedFiles` entry from
    `<serviceRoot>/shared/` into the new release.
 9. **Reload FPM** (`sudo php-fpm-reload.sh`).
+   Then the new release's console is asked for its commands (`<console_command> list --raw`).
+   Steps 10, 12, 13 and 17 run only the console commands it lists. A project without a
+   console, or with one that has no `list`, skips them all and still goes live.
 10. **Maintenance mode** — enable `hard` or `soft` on the current and new releases.
 11. **Hooks: `pre_deploy`** (Rhai; see below).
 12. **Deployment tasks** — clear opcache, clear ORM metadata/query caches; optionally

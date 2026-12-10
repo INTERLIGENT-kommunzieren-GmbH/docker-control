@@ -227,29 +227,39 @@ async fn create_deployment_archive(
     repo.checkout_tree(&obj, Some(&mut checkout))
         .context("Failed to checkout tree to temp directory")?;
 
-    // Run composer install inside a container for parity with bash
-    let php_version = get_env_var(project_dir, "PHP_VERSION").unwrap_or_else(|| "8.2".to_string());
-    let ssh_auth_port = std::env::var("SSH_AUTH_PORT")
-        .ok()
-        .or_else(|| get_env_var(project_dir, "SSH_AUTH_PORT"))
-        .unwrap_or_else(|| "host.docker.internal:2222".to_string());
+    // A release without composer.json (a plain PHP project, or one tagged before it
+    // used Composer) is deployed as it is.
+    if !temp_extract_dir.join("composer.json").exists() {
+        ui::info(format!(
+            "{} has no composer.json, skipping composer install.",
+            release
+        ));
+    } else {
+        // Run composer install inside a container for parity with bash
+        let php_version =
+            get_env_var(project_dir, "PHP_VERSION").unwrap_or_else(|| "8.2".to_string());
+        let ssh_auth_port = std::env::var("SSH_AUTH_PORT")
+            .ok()
+            .or_else(|| get_env_var(project_dir, "SSH_AUTH_PORT"))
+            .unwrap_or_else(|| "host.docker.internal:2222".to_string());
 
-    ui::info(format!(
-        "Running composer install via Docker (PHP {})...",
-        php_version
-    ));
+        ui::info(format!(
+            "Running composer install via Docker (PHP {})...",
+            php_version
+        ));
 
-    let status = docker::composer_run_command(
-        project_dir,
-        &temp_extract_dir,
-        &php_version,
-        &ssh_auth_port,
-        "composer i -o",
-    )?
-    .status()?;
-    if !status.success() {
-        let _ = fs::remove_dir_all(&temp_extract_dir);
-        return Err(anyhow!("Composer install failed"));
+        let status = docker::composer_run_command(
+            project_dir,
+            &temp_extract_dir,
+            &php_version,
+            &ssh_auth_port,
+            "composer i -o",
+        )?
+        .status()?;
+        if !status.success() {
+            let _ = fs::remove_dir_all(&temp_extract_dir);
+            return Err(anyhow!("Composer install failed"));
+        }
     }
 
     // 7z a <archive_path> <temp_dir>/*
@@ -404,90 +414,99 @@ async fn perform_deployment(ctx: DeploymentContext<'_>) -> Result<()> {
         console_new: &console_new,
     };
 
+    // Which console commands the new release has. A project without a console, or with
+    // one of its own that has no `list`, gets none of the console steps below.
+    let console_commands = available_console_commands(user, domain, &console_new);
+    if console_commands.is_empty() {
+        ui::warning(format!(
+            "No console with a command list at {}; skipping the console steps.",
+            console_new
+        ));
+    }
+    let console = |command: &str| -> Option<String> {
+        let name = command.split_whitespace().next().unwrap_or(command);
+        if console_commands.contains(name) {
+            Some(format!("{} {}", console_new, command))
+        } else {
+            if !console_commands.is_empty() {
+                ui::info(format!("Skipping {}: the console doesn't have it.", name));
+            }
+            None
+        }
+    };
+    let has_maintenance = console_commands.contains("shared:maintenance");
+
     // 8. Reload FPM
     ui::info("Reloading FPM...");
     let _ = ssh::exec_ssh(user, domain, "sudo php-fpm-reload.sh");
 
     // 9. Maintenance mode selection and activation
-    let maintenance_mode = if ctx.yes {
-        ctx.maintenance_mode.to_string()
-    } else {
-        Select::new("Select maintenance mode", vec!["hard", "soft"])
-            .with_starting_cursor(if ctx.maintenance_mode == "soft" { 1 } else { 0 })
-            .prompt()?
-            .to_string()
-    };
-    ui::info(format!("Enabling maintenance mode ({})", maintenance_mode));
-
-    // We try to enable maintenance on current if it exists, and on new.
-    let _ = ssh::exec_ssh(
-        user,
-        domain,
-        &format!(
-            "{} shared:maintenance {}",
-            console_current, maintenance_mode
-        ),
-    );
-    let _ = ssh::exec_ssh(
-        user,
-        domain,
-        &format!("{} shared:maintenance {}", console_new, maintenance_mode),
-    );
+    if has_maintenance {
+        let maintenance_mode = if ctx.yes {
+            ctx.maintenance_mode.to_string()
+        } else {
+            Select::new("Select maintenance mode", vec!["hard", "soft"])
+                .with_starting_cursor(if ctx.maintenance_mode == "soft" { 1 } else { 0 })
+                .prompt()?
+                .to_string()
+        };
+        ui::info(format!("Enabling maintenance mode ({})", maintenance_mode));
+        // We try to enable maintenance on current if it exists, and on new.
+        let _ = ssh::exec_ssh(
+            user,
+            domain,
+            &format!(
+                "{} shared:maintenance {}",
+                console_current, maintenance_mode
+            ),
+        );
+        let _ = ssh::exec_ssh(
+            user,
+            domain,
+            &format!("{} shared:maintenance {}", console_new, maintenance_mode),
+        );
+    }
 
     // 10. Hooks: pre_deploy
     execute_hook(&rhai_engine, &rhai_ast, &hook_ctx, "pre_deploy")?;
 
     // 11. Cache clearing, migrations, etc.
     ui::info("Executing deployment tasks...");
-    ssh::exec_ssh(user, domain, &format!("{} shared:clear-opcc", console_new))?;
-    ssh::exec_ssh(
-        user,
-        domain,
-        &format!("{} orm:clear-cache:metadata", console_new),
-    )?;
-    ssh::exec_ssh(
-        user,
-        domain,
-        &format!("{} orm:clear-cache:query", console_new),
-    )?;
-
-    if ctx.yes
-        || Confirm::new("Clear result cache?")
-            .with_default(false)
-            .prompt()?
-    {
-        ssh::exec_ssh(
-            user,
-            domain,
-            &format!("{} orm:clear-cache:result", console_new),
-        )?;
+    for command in [
+        "shared:clear-opcc",
+        "orm:clear-cache:metadata",
+        "orm:clear-cache:query",
+    ] {
+        if let Some(command) = console(command) {
+            ssh::exec_ssh(user, domain, &command)?;
+        }
     }
 
-    if ctx.yes
-        || Confirm::new("Execute migrations?")
-            .with_default(true)
-            .prompt()?
-    {
-        ssh::exec_ssh(
-            user,
-            domain,
-            &format!("{} migrations:migrate --no-interaction", console_new),
-        )?;
-    }
-
-    if ctx.yes
-        || Confirm::new("Execute schema-tool?")
-            .with_default(false)
-            .prompt()?
-    {
-        ssh::exec_ssh(
-            user,
-            domain,
-            &format!("{} orm:schema-tool:update --dump-sql", console_new),
-        )?;
+    let optional_steps = [
+        ("orm:clear-cache:result", "Clear result cache?", false),
+        (
+            "migrations:migrate --no-interaction",
+            "Execute migrations?",
+            true,
+        ),
+        (
+            "orm:schema-tool:update --dump-sql",
+            "Execute schema-tool?",
+            false,
+        ),
+    ];
+    for (command, question, default) in optional_steps {
+        if let Some(command) = console(command)
+            && (ctx.yes || Confirm::new(question).with_default(default).prompt()?)
+        {
+            ssh::exec_ssh(user, domain, &command)?;
+        }
     }
 
     let disable_maintenance = || {
+        if !has_maintenance {
+            return;
+        }
         // Best-effort: restore both the live release and the new release from maintenance mode.
         let _ = ssh::exec_ssh(
             user,
@@ -505,7 +524,8 @@ async fn perform_deployment(ctx: DeploymentContext<'_>) -> Result<()> {
     if ctx.env.cops_integration.unwrap_or(false) {
         ui::info("Executing COPS integration...");
 
-        if let Err(e) = ssh::exec_ssh(user, domain, &format!("{} cops:outdated", console_new)) {
+        if let Some(Err(e)) = console("cops:outdated").map(|cmd| ssh::exec_ssh(user, domain, &cmd))
+        {
             if ctx.yes {
                 disable_maintenance();
                 return Err(anyhow!(
@@ -525,7 +545,9 @@ async fn perform_deployment(ctx: DeploymentContext<'_>) -> Result<()> {
             }
         }
 
-        if let Err(e) = ssh::exec_ssh(user, domain, &format!("{} cops:permissions", console_new)) {
+        if let Some(Err(e)) =
+            console("cops:permissions").map(|cmd| ssh::exec_ssh(user, domain, &cmd))
+        {
             if ctx.yes {
                 disable_maintenance();
                 return Err(anyhow!(
@@ -572,21 +594,45 @@ async fn perform_deployment(ctx: DeploymentContext<'_>) -> Result<()> {
     )?;
 
     // 12. Maintenance mode OFF (on new release)
-    ui::info("Disabling maintenance mode...");
-    ssh::exec_ssh(
-        user,
-        domain,
-        &format!("{} shared:maintenance off", console_new),
-    )?;
+    if has_maintenance {
+        ui::info("Disabling maintenance mode...");
+        ssh::exec_ssh(
+            user,
+            domain,
+            &format!("{} shared:maintenance off", console_new),
+        )?;
+    }
 
     // 14. Final bytecode cache clear
-    ui::info("Final bytecode cache clear...");
-    ssh::exec_ssh(user, domain, &format!("{} shared:clear-opcc", console_new))?;
+    if console_commands.contains("shared:clear-opcc") {
+        ui::info("Final bytecode cache clear...");
+        ssh::exec_ssh(user, domain, &format!("{} shared:clear-opcc", console_new))?;
+    }
 
     // 15. Hooks: done_deploy
     execute_hook(&rhai_engine, &rhai_ast, &hook_ctx, "done_deploy")?;
 
     Ok(())
+}
+
+/// The command names `console list --raw` prints, one per line before the
+/// description. Empty when there is no console or it doesn't know `list`.
+fn available_console_commands(
+    user: &str,
+    domain: &str,
+    console: &str,
+) -> std::collections::HashSet<String> {
+    ssh::output_ssh(user, domain, &format!("{} list --raw", console))
+        .map(|out| parse_console_list(&out))
+        .unwrap_or_default()
+}
+
+fn parse_console_list(output: &str) -> std::collections::HashSet<String> {
+    output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -776,5 +822,21 @@ mod tests {
         });
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod console_list_tests {
+    use super::parse_console_list;
+
+    #[test]
+    fn parses_the_command_names_of_list_raw() {
+        let out = "completion                 Dump the shell completion script\n\
+                   shared:maintenance         Switch maintenance mode\n\
+                   migrations:migrate         Execute a migration\n";
+        let names = parse_console_list(out);
+        assert!(names.contains("shared:maintenance"));
+        assert!(names.contains("migrations:migrate"));
+        assert!(!names.contains("Switch"));
     }
 }
