@@ -2,7 +2,7 @@
 
 All notable changes since 2.3.0 are documented here.
 
-## Unreleased
+## 2.9.1 — 2026-12-15
 - The template's cron job runs the scheduler with `vendor/bin/cron shared:scheduler` when the application has `vendor/bin/cron`, and falls back to `./console shared:scheduler` otherwise. It also sets `IK_RUN_CONTEXT=cron`, so the application can tell a scheduler run from a web request or a console call. `dc2 update` brings the new `config/crontab` into a project. A project that edited its own `config/crontab` gets a conflict to resolve instead.
 - The Homebrew formula now has a `test` block, which checks that `docker-control` and `dc2` report the installed version.
 
