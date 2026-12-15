@@ -2,6 +2,10 @@
 
 All notable changes since 2.3.0 are documented here.
 
+## Unreleased
+- The template's cron job runs the scheduler with `vendor/bin/cron shared:scheduler` when the application has `vendor/bin/cron`, and falls back to `./console shared:scheduler` otherwise. It also sets `IK_RUN_CONTEXT=cron`, so the application can tell a scheduler run from a web request or a console call. `dc2 update` brings the new `config/crontab` into a project. A project that edited its own `config/crontab` gets a conflict to resolve instead.
+- The Homebrew formula now has a `test` block, which checks that `docker-control` and `dc2` report the installed version.
+
 ## 2.9.0 — 2026-12-10
 - `merge` can now merge down as well as up. After you pick the release branch it asks for the direction, or you pass `--up` / `--down`. Merging down backports commits from the primary branch into the release branch. You pick the commits from a list, they are cherry-picked onto a `<primary>-into-<release>` branch (e.g. `main-into-2.8.x`) cut from the release branch, and that branch is pushed for a PR into the release branch. The list leaves out merge commits, `release:` commits, and changes the release branch already has, such as the copies an earlier merge up put on main. Merging up works as before.
 

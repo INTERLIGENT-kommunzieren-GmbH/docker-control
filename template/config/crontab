@@ -1,3 +1,4 @@
 MAILTO=""
+IK_RUN_CONTEXT=cron
 # m h  dom mon dow   command
-* * * * * cd /var/www/html; /var/www/html/console shared:scheduler 1>/dev/null
+* * * * * cd /var/www/html; if [ -x /var/www/html/vendor/bin/cron ]; then /var/www/html/vendor/bin/cron shared:scheduler 1>/dev/null; else /var/www/html/console shared:scheduler 1>/dev/null; fi
