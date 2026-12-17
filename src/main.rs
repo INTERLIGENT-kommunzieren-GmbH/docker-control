@@ -46,7 +46,7 @@ enum Commands {
     /// Build the Docker containers for the project
     Build {
         /// Pass additional arguments to docker-compose build
-        #[arg(trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Open a shell inside a container, or run a one-shot command in it after `--`
@@ -117,6 +117,18 @@ enum Commands {
     InstallClaude,
     /// Install all Homebrew-installable dependencies, including optional ones
     InstallDeps,
+    /// Register docker-control's MCP server with Claude Code
+    InstallMcp {
+        /// Where Claude Code keeps the registration
+        #[arg(long, value_enum, default_value_t = commands::install_mcp::McpScope::User)]
+        scope: commands::install_mcp::McpScope,
+
+        /// Name of the server in Claude Code
+        #[arg(long, default_value = "docker-control")]
+        name: String,
+    },
+    /// Run the MCP server on stdio, for Claude Code and other MCP clients
+    Mcp,
     /// Merge a release branch up into main, or main down into a release branch, via cherry-pick
     Merge {
         /// Optional module name
@@ -127,6 +139,19 @@ enum Commands {
         /// Backport selected commits of the primary branch down into the release branch
         #[arg(long)]
         down: bool,
+        /// Release branch to merge (skips the branch prompt)
+        #[arg(long)]
+        branch: Option<String>,
+        /// Commits to backport with --down, as hashes or prefixes (comma-separated)
+        #[arg(long, value_delimiter = ',', requires = "down")]
+        commits: Option<Vec<String>>,
+        /// Don't ask: use the main project unless MODULE is given, cherry-pick and push.
+        /// Anything the flags leave open is an error instead of a prompt
+        #[arg(short, long)]
+        yes: bool,
+        /// Keep the merge branch in its local worktree instead of pushing it
+        #[arg(long)]
+        no_push: bool,
     },
     /// Manage vendor modules checked out for local development
     Module {
@@ -141,6 +166,12 @@ enum Commands {
     Release {
         /// Optional module name
         module: Option<String>,
+        /// Version bump, skips the questions (the main project unless MODULE is given)
+        #[arg(long, value_enum)]
+        bump: Option<commands::release::ReleaseBump>,
+        /// Release branch (X.Y.x) for a patch release
+        #[arg(long)]
+        branch: Option<String>,
     },
     /// Restart the project containers
     Restart,
@@ -293,17 +324,26 @@ fn main() {
     // before creating the Tokio runtime so set_var is single-threaded (safe).
     // Skip for commands that don't use SSH and would otherwise block on `docker info`
     // inside detect_platform() before the user sees any output.
-    let no_ssh_needed = args.iter().any(|a: &String| {
-        a == "--help"
-            || a == "-h"
-            || a == "--version"
-            || a == "-V"
-            || a == "docker-cli-plugin-metadata"
-            || a == "upgrade"
-            || a == "install-claude"
-            || a == "install-deps"
-            || a == "user-manual"
-    });
+    // Subcommand names count only as the subcommand itself: a custom script's argument
+    // that happens to be `mcp` or `upgrade` must not switch the agent off for that script.
+    let subcommand =
+        commands::custom::split_leading_subcommand(args, &global_flag_tokens(&Cli::command()))
+            .map(|(token, _)| token);
+    let no_ssh_needed = args
+        .iter()
+        .any(|a: &String| a == "--help" || a == "-h" || a == "--version" || a == "-V")
+        || matches!(
+            subcommand.as_deref(),
+            Some(
+                "docker-cli-plugin-metadata"
+                    | "upgrade"
+                    | "install-claude"
+                    | "install-deps"
+                    | "install-mcp"
+                    | "mcp"
+                    | "user-manual"
+            )
+        );
     if !no_ssh_needed && std::env::var("DOCKER_CONTROL_SKIP_SSH_AGENT").is_err() {
         let platform_info = utils::platform::detect_platform();
         if !utils::forwarding::is_port_open(&platform_info.bind_ip, SSH_AGENT_PORT) {
@@ -426,6 +466,13 @@ async fn async_main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // The MCP server owns stdout for JSON-RPC, so it starts before anything below can
+    // print to it (dependency check, asset extraction, self-upgrade offer). Each tool
+    // call runs a fresh docker-control subprocess, which does all of that for itself.
+    if leading_token.as_deref() == Some("mcp") {
+        return commands::mcp::serve(&project_dir);
+    }
+
     if is_help {
         let summary = commands::status::get_summary(&project_dir).await;
         let status_line = format!("{}: {}", ui::yellow("Project Status"), ui::cyan(summary));
@@ -480,9 +527,9 @@ async fn async_main() -> anyhow::Result<()> {
     // gated behind the dependency check that would abort on the very deps it installs.
     // `user-manual` just opens a PDF and needs none of the external tools, so don't force
     // a full dependency check (e.g. Docker) on it either.
-    let skip_dependency_check = own_args
-        .iter()
-        .any(|a| a == "install-claude" || a == "install-deps" || a == "user-manual");
+    let skip_dependency_check = own_args.iter().any(|a| {
+        a == "install-claude" || a == "install-deps" || a == "install-mcp" || a == "user-manual"
+    });
     if !skip_dependency_check && std::env::var("DOCKER_CONTROL_SKIP_DEPENDENCY_CHECK").is_err() {
         utils::dependencies::check_dependencies()?;
     }
@@ -520,11 +567,16 @@ async fn async_main() -> anyhow::Result<()> {
             .map(|sub| sub.get_name().to_string());
 
         if let Some(canonical_name) = canonical_name {
-            if let Some(script_path) = commands::custom::resolve_clash(
-                &project_dir,
-                &subcommand_name,
-                &commands::custom::InteractiveClashPromptProvider,
-            )? {
+            let preset_custom = std::env::var(commands::custom::RUN_CUSTOM_ENV)
+                .is_ok_and(|name| name == subcommand_name);
+            let clash_provider: &dyn commands::custom::ClashPromptProvider = if preset_custom {
+                &commands::custom::PresetClashPromptProvider(commands::custom::ClashChoice::Custom)
+            } else {
+                &commands::custom::InteractiveClashPromptProvider
+            };
+            if let Some(script_path) =
+                commands::custom::resolve_clash(&project_dir, &subcommand_name, clash_provider)?
+            {
                 // Mirror the managed-project gate the built-in itself would have
                 // enforced; keep this list in sync with the `check_managed` calls in
                 // the match arms below.
@@ -644,7 +696,23 @@ async fn async_main() -> anyhow::Result<()> {
         Commands::InstallDeps => {
             commands::install_deps::execute()?;
         }
-        Commands::Merge { module, up, down } => {
+        Commands::InstallMcp { scope, name } => {
+            commands::install_mcp::execute(&project_dir, scope, &name)?;
+        }
+        Commands::Mcp => {
+            // Normally dispatched before this point; reached only via an unusual argv
+            // (e.g. a global flag after `mcp`).
+            commands::mcp::serve(&project_dir)?;
+        }
+        Commands::Merge {
+            module,
+            up,
+            down,
+            branch,
+            commits,
+            yes,
+            no_push,
+        } => {
             let direction = if up {
                 Some(commands::merge::MergeDirection::Up)
             } else if down {
@@ -657,6 +725,12 @@ async fn async_main() -> anyhow::Result<()> {
                 module,
                 commands::merge::MergeOptions {
                     direction,
+                    prompt_provider: Box::new(commands::merge::FlagMergePromptProvider {
+                        branch,
+                        commits,
+                        yes,
+                        no_push,
+                    }),
                     ..Default::default()
                 },
             )?;
@@ -676,11 +750,27 @@ async fn async_main() -> anyhow::Result<()> {
         Commands::PullIngress => {
             docker::execute_ingress_compose(&["pull"])?;
         }
-        Commands::Release { module } => {
+        Commands::Release {
+            module,
+            bump,
+            branch,
+        } => {
+            if branch.is_some() && bump.is_some_and(|b| b != commands::release::ReleaseBump::Patch)
+            {
+                return Err(anyhow::anyhow!(
+                    "--branch picks the branch of a patch release; it can't be used with --bump major or minor"
+                ));
+            }
             commands::release::execute(
                 &project_dir,
                 module,
-                commands::release::ReleaseOptions::default(),
+                commands::release::ReleaseOptions {
+                    prompt_provider: Box::new(commands::release::FlagPromptProvider {
+                        bump,
+                        branch,
+                    }),
+                    ..Default::default()
+                },
             )?;
         }
         Commands::Restart => {

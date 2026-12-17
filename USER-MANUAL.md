@@ -41,6 +41,7 @@ This manual uses `docker-control` throughout; substitute whichever form you pref
 13. [Environment variables](#13-environment-variables)
 14. [Dependencies](#14-dependencies)
 15. [Troubleshooting](#15-troubleshooting)
+16. [Claude Code integration (MCP)](#16-claude-code-integration-mcp)
 
 ---
 
@@ -528,9 +529,17 @@ Create a new release with automatic semantic versioning. Optionally target a ven
 module (otherwise you're prompted to choose the main project or a vendor module when
 modules exist). See [Release & merge workflows in depth](#11-release--merge-workflows-in-depth).
 
+Pass `--bump major|minor|patch` (and `--branch X.Y.x` for a patch release) to answer the
+questions up front. With `--bump` and no module, the main project is released. A patch
+release with several `X.Y.x` branches needs `--branch`; without it the command fails and
+lists them instead of asking. `--branch` only goes with a patch release, and
+`--bump patch` fails in a repository that has no release branch yet: the first release
+(1.0.x) needs `--bump major` or `minor`.
+
 ```bash
 docker-control release
 docker-control release some-vendor-module
+docker-control release --bump patch --branch 2.8.x
 ```
 
 #### `merge [module] [--up|--down]`
@@ -541,9 +550,18 @@ primary into the release branch via `<primary>-into-<release>`. Without a flag y
 for the direction. See
 [Release & merge workflows in depth](#11-release--merge-workflows-in-depth).
 
+| Option | Description |
+|---|---|
+| `--up` / `--down` | Direction, skips that question. |
+| `--branch <X.Y.x>` | Release branch, skips that question. |
+| `--commits <hash,…>` | With `--down`: the commits to backport, as hashes or unique prefixes (at least 4 characters). |
+| `-y, --yes` | Don't ask anything: use the main project unless a module is given, cherry-pick, and push. A choice the flags leave open (direction, branch when there are several, commits for `--down`) is an error listing the options. A cherry-pick conflict aborts the merge. |
+| `--no-push` | Keep the merge branch in its worktree under `releases/` instead of pushing it. |
+
 ```bash
 docker-control merge          # asks for the direction
 docker-control merge --down   # backport fixes from main into a release branch
+docker-control merge --down --branch 2.8.x --commits 1a2b3c4,5d6e7f8 --yes
 ```
 
 #### `deploy <env> [options]`
@@ -696,6 +714,34 @@ extra confirmation) and streams the installer's own output. Requires `curl` and 
 ```bash
 docker-control install-claude
 ```
+
+#### `install-mcp [--scope user|project|local] [--name NAME]`
+Register docker-control's MCP server with Claude Code (`claude mcp add … -- docker-control mcp`),
+so Claude can start and stop the stack, run commands in the containers, read logs, link
+modules, release, merge and deploy. See
+[Claude Code integration (MCP)](#16-claude-code-integration-mcp). Needs Claude Code on
+`PATH`; install it with `install-claude` first.
+
+| Option | Description |
+|---|---|
+| `--scope user` | Default. Available in every project you open in Claude Code. |
+| `--scope project` | Written to the project's `.mcp.json`, to commit and share with the team. Registers the bare `docker-control` command so the file works on every machine. |
+| `--scope local` | This project only, for you. |
+| `--name NAME` | Server name in Claude Code (default `docker-control`). |
+
+Running it again replaces the earlier registration. For `user` and `local` scope it
+registers Homebrew's `bin/docker-control` rather than the versioned keg, so the
+registration survives `brew upgrade`.
+
+```bash
+docker-control install-mcp
+docker-control install-mcp --scope project
+```
+
+#### `mcp`
+Run the MCP server on stdin/stdout. Claude Code (or another MCP client) starts this
+itself; you don't run it by hand. `docker-control --dir <project> mcp` sets the default
+project directory, which is otherwise the directory the client starts it in.
 
 #### `upgrade`
 Upgrade `docker-control` itself via Homebrew (`brew upgrade …/docker-control`). The tool
@@ -1182,3 +1228,65 @@ and offers to pull. Set `DOCKER_CONTROL_SKIP_IMAGE_CHECK=1` to disable.
 
 *This manual documents `docker-control` and is kept alongside the source. For a concise
 command list, run `docker-control --help`.*
+
+---
+
+## 16. Claude Code integration (MCP)
+
+`docker-control mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server.
+With it registered, Claude Code can operate the project directly instead of typing `dc2`
+commands into a shell. To set it up:
+
+```bash
+dc2 install-claude   # if Claude Code isn't installed yet
+dc2 install-mcp      # register the server (user scope: every project)
+```
+
+Then restart Claude Code, or check the connection with `/mcp`.
+
+Each tool works on the directory Claude Code was started in. Every tool also takes an
+optional `dir` parameter for another project.
+
+| Tool | Runs |
+|---|---|
+| `status`, `show_running` | `status`, `show-running` |
+| `start`, `stop`, `restart`, `pull`, `build` | the same commands (`build` takes extra `args`) |
+| `exec` | `console [container] -- <command>`: composer, `bin/console`, phpunit, … in the php container as www-data |
+| `logs` | `docker compose logs` (`service`, `tail`, `since`) |
+| `doctor` | `doctor [--fix]` |
+| `update` | `update --check`; with `apply`, `update --yes [--force-template]` |
+| `cleanup_backups` | `cleanup-backups --yes` with `keep` / `older_than_days` / `all` / `dry_run` |
+| `start_ingress`, `stop_ingress`, `restart_ingress`, `status_ingress`, `pull_ingress` | the ingress commands |
+| `module_list`, `module_link`, `module_unlink`, `module_create`, `module_purge` | `module …` (with `--yes`) |
+| `release` | `release --bump … [--branch …] [module]` |
+| `merge` | `merge --up/--down [--branch …] [--commits …] --yes [--no-push]` |
+| `deploy` | `deploy <env> --release <tag> --yes [--maintenance-mode …]` |
+| `list_custom_commands`, `run_custom_command` | the project's control scripts (only those; a script named like a built-in runs the script) |
+
+How the tools behave:
+
+- **Nothing prompts.** Each call runs `docker-control` as a separate process with no
+  terminal. A question that a parameter doesn't answer makes the call fail, and the
+  error lists the choices. For example, `merge` with `direction: "down"` and no `commits`
+  returns the candidate commits. `sudo` and SSH can't ask for a password either:
+  `doctor` with `fix` works only with password-less sudo, and `deploy` needs your SSH key
+  in the agent.
+- **Output** is the command's stdout and stderr together, without colours, with the exit
+  code at the end. Very long output keeps its last 60 KB.
+- **Calls run side by side**, so a long build doesn't hold up other tools. Each call
+  has a time limit: 10 minutes for `exec`, an hour for the rest. Every tool takes
+  `timeout_seconds` to change it. A call that runs out of time, or that Claude Code
+  cancels, is killed along with everything it started on the host. A command that
+  `exec` started inside a container can keep running there, because `docker exec` doesn't
+  pass the kill on; use `exec` with `["pkill", …]` or `restart` to stop it.
+- **Not available as tools**, because they need answers at a keyboard: `init`,
+  `add-deploy-config`, `create-control-script`, `migrate`, the interactive `console`
+  shell, and the self-management commands (`upgrade`, `install-*`, `trust-ca`,
+  `user-manual`).
+- Tools that only read (`status`, `logs`, `module_list`, …) are marked read-only, and
+  `deploy`, `release`, `merge`, `stop_ingress`, `module_unlink`/`module_purge` and
+  `cleanup_backups` are marked destructive. Claude Code asks for permission before it
+  uses a tool, unless you allowed it.
+- Long commands (`build`, `deploy`) can also take longer than Claude Code's own MCP tool
+  timeout. Raise that with the `MCP_TOOL_TIMEOUT` environment variable (milliseconds) if
+  they are cut off.

@@ -73,7 +73,7 @@ pub enum ModuleAction {
         yes: bool,
 
         /// Extra arguments forwarded to `composer update` (e.g. -W, --no-scripts)
-        #[arg(trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         composer_args: Vec<String>,
     },
     /// Restore a linked module to a normal Composer install under vendor/
@@ -103,7 +103,7 @@ pub enum ModuleAction {
         yes: bool,
 
         /// Extra arguments forwarded to `composer require`
-        #[arg(trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         composer_args: Vec<String>,
     },
     /// Delete a development checkout left in htdocs/modules/ by an earlier unlink

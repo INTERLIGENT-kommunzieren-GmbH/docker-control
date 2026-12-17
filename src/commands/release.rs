@@ -12,6 +12,12 @@ pub trait PromptProvider {
     fn confirm_new_feature(&self) -> Result<bool>;
     fn select_patch_branch(&self, branches: Vec<String>) -> Result<String>;
     fn select_module(&self, modules: Vec<String>) -> Result<String>;
+
+    /// Called when the repository has no release branches yet, before the initial 1.0.x
+    /// release is created in place of the requested bump.
+    fn allow_initial_release(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub struct InteractivePromptProvider;
@@ -38,6 +44,85 @@ impl PromptProvider for InteractivePromptProvider {
     }
 }
 
+/// The version bump `release --bump` asks for, answering the breaking-change/new-feature
+/// questions up front.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseBump {
+    Major,
+    Minor,
+    Patch,
+}
+
+/// Answers the release prompts from `--bump` / `--branch`, and falls back to asking for
+/// whatever those flags leave open. With `--bump` set the run is meant to be unattended
+/// (the MCP server drives it with stdin closed), so nothing that can still be decided
+/// falls through to a prompt: an omitted module means the main project, and a patch
+/// release with several branches to choose from is an error naming them.
+pub struct FlagPromptProvider {
+    pub bump: Option<ReleaseBump>,
+    pub branch: Option<String>,
+}
+
+impl PromptProvider for FlagPromptProvider {
+    fn confirm_breaking_change(&self) -> Result<bool> {
+        match self.bump {
+            Some(bump) => Ok(bump == ReleaseBump::Major),
+            None => InteractivePromptProvider.confirm_breaking_change(),
+        }
+    }
+
+    fn confirm_new_feature(&self) -> Result<bool> {
+        match self.bump {
+            Some(bump) => Ok(bump == ReleaseBump::Minor),
+            None => InteractivePromptProvider.confirm_new_feature(),
+        }
+    }
+
+    fn select_patch_branch(&self, branches: Vec<String>) -> Result<String> {
+        if let Some(branch) = &self.branch {
+            if branches.contains(branch) {
+                return Ok(branch.clone());
+            }
+            return Err(anyhow!(
+                "'{}' is not a release branch. Available: {}",
+                branch,
+                branches.join(", ")
+            ));
+        }
+        if self.bump.is_some() {
+            if let [only] = branches.as_slice() {
+                return Ok(only.clone());
+            }
+            return Err(anyhow!(
+                "A patch release needs --branch to pick the release branch. Available: {}",
+                branches.join(", ")
+            ));
+        }
+        InteractivePromptProvider.select_patch_branch(branches)
+    }
+
+    fn allow_initial_release(&self) -> Result<()> {
+        // A patch release (or a named branch) needs an existing release branch; quietly
+        // creating 1.0.x instead would be a different release than the one asked for.
+        if self.bump == Some(ReleaseBump::Patch) || self.branch.is_some() {
+            return Err(anyhow!(
+                "There are no release branches yet, so there is nothing to patch. \
+                 Use --bump major or minor to create the initial 1.0.x release."
+            ));
+        }
+        Ok(())
+    }
+
+    fn select_module(&self, modules: Vec<String>) -> Result<String> {
+        if self.bump.is_some() {
+            return Ok(MAIN_PROJECT.to_string());
+        }
+        InteractivePromptProvider.select_module(modules)
+    }
+}
+
+const MAIN_PROJECT: &str = "Main Project";
+
 pub struct ReleaseOptions {
     pub prompt_provider: Box<dyn PromptProvider>,
     pub skip_composer: bool,
@@ -61,11 +146,11 @@ pub fn execute(project_dir: &Path, module: Option<String>, options: ReleaseOptio
     if selected_module.is_none() {
         let vendor_modules = GitService::list_vendor_modules(project_dir)?;
         if !vendor_modules.is_empty() {
-            let mut opts = vec!["Main Project".to_string()];
+            let mut opts = vec![MAIN_PROJECT.to_string()];
             opts.extend(vendor_modules);
 
             let selection = options.prompt_provider.select_module(opts)?;
-            if selection != "Main Project" {
+            if selection != MAIN_PROJECT {
                 selected_module = Some(selection);
             }
         }
@@ -97,6 +182,7 @@ pub fn execute(project_dir: &Path, module: Option<String>, options: ReleaseOptio
     let branches = git.list_release_branches()?;
 
     let (release, release_type) = if branches.is_empty() {
+        options.prompt_provider.allow_initial_release()?;
         ui::info("No existing release branches found. Creating initial release 1.0.x...");
         ("1.0.x".to_string(), "INITIAL")
     } else {
@@ -485,4 +571,89 @@ fn get_next_patch(git: &GitService, branch: &str) -> Result<String> {
     patches.sort();
     let next_patch = patches.last().map(|p| p + 1).unwrap_or(0);
     Ok(format!("{}.{}", prefix, next_patch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags(bump: Option<ReleaseBump>, branch: Option<&str>) -> FlagPromptProvider {
+        FlagPromptProvider {
+            bump,
+            branch: branch.map(String::from),
+        }
+    }
+
+    fn branches(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn bump_answers_the_version_questions() {
+        let major = flags(Some(ReleaseBump::Major), None);
+        assert!(major.confirm_breaking_change().unwrap());
+
+        let minor = flags(Some(ReleaseBump::Minor), None);
+        assert!(!minor.confirm_breaking_change().unwrap());
+        assert!(minor.confirm_new_feature().unwrap());
+
+        let patch = flags(Some(ReleaseBump::Patch), None);
+        assert!(!patch.confirm_breaking_change().unwrap());
+        assert!(!patch.confirm_new_feature().unwrap());
+    }
+
+    #[test]
+    fn patch_or_branch_refuses_the_initial_release() {
+        assert!(
+            flags(Some(ReleaseBump::Patch), None)
+                .allow_initial_release()
+                .is_err()
+        );
+        assert!(flags(None, Some("1.2.x")).allow_initial_release().is_err());
+        assert!(
+            flags(Some(ReleaseBump::Minor), None)
+                .allow_initial_release()
+                .is_ok()
+        );
+        assert!(flags(None, None).allow_initial_release().is_ok());
+    }
+
+    #[test]
+    fn bump_without_module_means_main_project() {
+        let provider = flags(Some(ReleaseBump::Minor), None);
+        let selected = provider
+            .select_module(branches(&[MAIN_PROJECT, "acme/foo"]))
+            .unwrap();
+        assert_eq!(selected, MAIN_PROJECT);
+    }
+
+    #[test]
+    fn patch_branch_must_be_a_release_branch() {
+        let provider = flags(Some(ReleaseBump::Patch), Some("2.8.x"));
+        assert_eq!(
+            provider
+                .select_patch_branch(branches(&["2.7.x", "2.8.x"]))
+                .unwrap(),
+            "2.8.x"
+        );
+
+        let provider = flags(Some(ReleaseBump::Patch), Some("9.9.x"));
+        let err = provider
+            .select_patch_branch(branches(&["2.7.x", "2.8.x"]))
+            .unwrap_err();
+        assert!(err.to_string().contains("2.7.x, 2.8.x"));
+    }
+
+    #[test]
+    fn unattended_patch_picks_the_only_branch_and_refuses_to_guess() {
+        let provider = flags(Some(ReleaseBump::Patch), None);
+        assert_eq!(
+            provider.select_patch_branch(branches(&["2.8.x"])).unwrap(),
+            "2.8.x"
+        );
+        let err = provider
+            .select_patch_branch(branches(&["2.7.x", "2.8.x"]))
+            .unwrap_err();
+        assert!(err.to_string().contains("--branch"));
+    }
 }

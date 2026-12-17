@@ -270,3 +270,54 @@ fn repo_list_remote_branches(path: &std::path::Path) -> Result<Vec<String>> {
         .collect();
     Ok(branches)
 }
+
+/// A merge that fails after creating its branch (here: a cherry-pick conflict, aborted)
+/// must not leave the branch behind, or running it again stops at "already exists".
+#[test]
+fn test_failed_merge_down_can_be_retried() -> Result<()> {
+    let repo = TestRepo::new("merge_down_retry")?;
+    repo.setup_basic_project()?;
+    let htdocs = repo.root.join("htdocs");
+
+    TestRepo::git_run(&htdocs, &["checkout", "-b", "1.0.x"])?;
+    repo.write_file("htdocs/shared.txt", "release")?;
+    repo.commit_all("release side")?;
+    TestRepo::git_run(&htdocs, &["push", "origin", "1.0.x"])?;
+    TestRepo::git_run(&htdocs, &["checkout", "main"])?;
+
+    repo.write_file("htdocs/shared.txt", "main")?;
+    repo.commit_all("fix: conflicting")?;
+    repo.write_file("htdocs/clean.txt", "clean")?;
+    repo.commit_all("fix: clean")?;
+    TestRepo::git_run(&htdocs, &["push", "origin", "main"])?;
+
+    let options = |pick: &str| MergeOptions {
+        prompt_provider: Box::new(MockMergePromptProvider {
+            module: None,
+            release_branch: "1.0.x".to_string(),
+            confirm_cherry_pick: true,
+            conflict_resolution: "Abort".to_string(),
+            confirm_push: true,
+            select_summaries: vec![pick.to_string()],
+            not_offered: vec![],
+        }),
+        keep_worktree: false,
+        direction: Some(MergeDirection::Down),
+    };
+
+    assert!(execute(&repo.root, None, options("fix: conflicting")).is_err());
+    let branches = Command::new("git")
+        .args(["branch", "--list", "main-into-1.0.x"])
+        .current_dir(&htdocs)
+        .output()?;
+    assert!(
+        String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+        "the failed merge left its branch behind"
+    );
+
+    execute(&repo.root, None, options("fix: clean"))?;
+    let log = log_summaries(&htdocs, "origin/1.0.x..origin/main-into-1.0.x")?;
+    assert_eq!(log, vec!["fix: clean".to_string()]);
+
+    Ok(())
+}

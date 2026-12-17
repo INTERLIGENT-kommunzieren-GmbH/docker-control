@@ -35,6 +35,7 @@ pub fn run_script(project_dir: &Path, script_path: &Path, args: &[String]) -> Re
         .args(args)
         .current_dir(project_dir)
         .env("PROJECT_DIR", project_dir)
+        .env_remove(RUN_CUSTOM_ENV)
         .status()?;
 
     if !status.success() {
@@ -85,6 +86,21 @@ pub trait ClashPromptProvider {
 }
 
 pub struct InteractiveClashPromptProvider;
+
+/// Set by the MCP server to the name of the custom script it means to run, so a script
+/// named like a built-in runs without the clash question (which, with no terminal, would
+/// fall back to the built-in). Removed again for the script itself, so a script that calls
+/// `dc2 <same name>` gets the built-in.
+pub const RUN_CUSTOM_ENV: &str = "DOCKER_CONTROL_RUN_CUSTOM";
+
+/// Answers the clash question with a fixed choice.
+pub struct PresetClashPromptProvider(pub ClashChoice);
+
+impl ClashPromptProvider for PresetClashPromptProvider {
+    fn resolve(&self, _command_name: &str) -> Result<ClashChoice> {
+        Ok(self.0)
+    }
+}
 
 impl ClashPromptProvider for InteractiveClashPromptProvider {
     fn resolve(&self, command_name: &str) -> Result<ClashChoice> {

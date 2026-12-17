@@ -7,6 +7,8 @@ pub mod doctor;
 pub mod init;
 pub mod install_claude;
 pub mod install_deps;
+pub mod install_mcp;
+pub mod mcp;
 pub mod merge;
 pub mod migrate;
 pub mod module;

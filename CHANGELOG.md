@@ -2,6 +2,16 @@
 
 All notable changes since 2.3.0 are documented here.
 
+## Unreleased
+- New `mcp` command: a Model Context Protocol server, so Claude Code can run docker-control itself. It has 27 tools covering the project and ingress lifecycle, running commands in the containers (`exec`), container logs, `doctor`, `update`, `cleanup-backups`, modules, `release`, `merge`, `deploy` and custom control scripts. Each call runs non-interactively, and a question a parameter doesn't answer fails with the list of choices. See the user manual's new "Claude Code integration (MCP)" section.
+- New `install-mcp` command registers that server with Claude Code (`claude mcp add`). It uses user scope by default; `--scope project` writes a shareable `.mcp.json`.
+- `release` takes `--bump major|minor|patch` and `--branch X.Y.x` to skip its questions. With `--bump`, an omitted module means the main project. `--branch` goes only with a patch release, and `--bump patch` fails when there is no release branch to patch instead of creating 1.0.x.
+- `merge` takes `--branch`, `--commits` (for `--down`), `--yes` and `--no-push` to run without questions. With `--yes`, a choice the flags leave open is an error listing the options, and a cherry-pick conflict aborts the merge. A cherry-pick conflict also aborts when stdin is not a terminal, where there was no one to ask.
+
+- A failed `merge` (a cherry-pick conflict, for instance) no longer leaves its local merge branch behind, which made the next attempt stop with "Merge branch … already exists". The commits are now chosen before the branch and worktrees are created, so cancelling there leaves nothing behind either.
+- The extra arguments of `build`, `module link` and `module create` may start with `-`: `dc2 build --no-cache php` and `dc2 module link a/b -W` pass the flags on instead of rejecting them.
+- A custom script whose arguments include a built-in's name, such as `mcp` or `upgrade`, gets SSH agent forwarding again. Only the subcommand itself decides whether the agent is needed.
+
 ## 2.9.1 — 2026-12-15
 - The template's cron job runs the scheduler with `vendor/bin/cron shared:scheduler` when the application has `vendor/bin/cron`, and falls back to `./console shared:scheduler` otherwise. It also sets `IK_RUN_CONTEXT=cron`, so the application can tell a scheduler run from a web request or a console call. `dc2 update` brings the new `config/crontab` into a project. A project that edited its own `config/crontab` gets a conflict to resolve instead.
 - The Homebrew formula now has a `test` block, which checks that `docker-control` and `dc2` report the installed version.
